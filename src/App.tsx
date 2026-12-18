@@ -1,0 +1,346 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  createChat,
+  fetchChats,
+  fetchHealth,
+  fetchMessages,
+  fetchModels,
+  fetchOllamaStatus,
+  fetchProviders,
+  sendMessage,
+  type ChatSummary,
+  type HealthResponse,
+  type Message,
+  type ModelChoice,
+  type OllamaStatus,
+  type Provider,
+  type ProviderKind,
+} from "./api";
+import { ProvidersPanel } from "./components/ProvidersPanel";
+import "./App.css";
+
+type ChoiceOption = ModelChoice & { key: string; label: string };
+
+const choiceKey = (choice: ModelChoice) => `${choice.providerId}|${choice.model}`;
+
+function App() {
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [backendError, setBackendError] = useState<string | null>(null);
+  const [providers, setProviders] = useState<Provider[]>([]);
+  const [defaults, setDefaults] = useState<Record<ProviderKind, string>>({
+    ollama: "http://127.0.0.1:11434",
+    "openai-compatible": "https://api.openai.com/v1",
+  });
+  const [ollama, setOllama] = useState<OllamaStatus | null>(null);
+  const [options, setOptions] = useState<ChoiceOption[]>([]);
+  const [chats, setChats] = useState<ChatSummary[]>([]);
+  const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [selectedKey, setSelectedKey] = useState("");
+  const [draft, setDraft] = useState("");
+  const [streamingText, setStreamingText] = useState<string | null>(null);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [showProviders, setShowProviders] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const threadEndRef = useRef<HTMLDivElement | null>(null);
+
+  const selectedOption = useMemo(
+    () => options.find((option) => option.key === selectedKey) ?? null,
+    [options, selectedKey],
+  );
+
+  const refreshHealth = useCallback(async () => {
+    try {
+      setHealth(await fetchHealth());
+      setBackendError(null);
+    } catch (error) {
+      setHealth(null);
+      setBackendError(error instanceof Error ? error.message : "Arka uca bağlanılamadı.");
+    }
+  }, []);
+
+  const refreshProviders = useCallback(async () => {
+    const data = await fetchProviders();
+    setProviders(data.providers);
+    setDefaults(data.defaults);
+
+    const results = await Promise.allSettled(
+      data.providers.map(async (provider) => {
+        const { models } = await fetchModels(provider.id);
+        return models.map<ChoiceOption>((model) => ({
+          providerId: provider.id,
+          model,
+          key: choiceKey({ providerId: provider.id, model }),
+          label: `${model} · ${provider.name}`,
+        }));
+      }),
+    );
+    const flattened = results.flatMap((result) => (result.status === "fulfilled" ? result.value : []));
+    setOptions(flattened);
+    setSelectedKey((current) =>
+      flattened.some((option) => option.key === current) ? current : (flattened[0]?.key ?? ""),
+    );
+  }, []);
+
+  const refreshOllama = useCallback(async () => {
+    try {
+      setOllama(await fetchOllamaStatus());
+    } catch {
+      setOllama({ reachable: false, baseUrl: "", modelCount: 0 });
+    }
+  }, []);
+
+  const refreshChats = useCallback(async () => {
+    const { chats: list } = await fetchChats();
+    setChats(list);
+    return list;
+  }, []);
+
+  const loadMessages = useCallback(async (chatId: string) => {
+    const { messages: list } = await fetchMessages(chatId);
+    setMessages(list);
+  }, []);
+
+  // İlk yükleme ve periyodik sağlık kontrolü.
+  useEffect(() => {
+    void refreshHealth();
+    void refreshProviders().catch(() => undefined);
+    void refreshOllama();
+    void refreshChats().catch(() => undefined);
+    const timer = window.setInterval(() => void refreshHealth(), 5000);
+    return () => window.clearInterval(timer);
+  }, [refreshHealth, refreshProviders, refreshOllama, refreshChats]);
+
+  // Sohbet seçildiğinde mesajları ve o sohbetin son modelini yükle.
+  useEffect(() => {
+    if (!activeChatId) {
+      setMessages([]);
+      return;
+    }
+    void loadMessages(activeChatId);
+    const chat = chats.find((item) => item.id === activeChatId);
+    if (chat?.providerId && chat.model) {
+      setSelectedKey(choiceKey({ providerId: chat.providerId, model: chat.model }));
+    }
+    // chats bilinçli olarak bağımlılıkta değil: yalnızca sohbet değişince çalışır.
+  }, [activeChatId, loadMessages]);
+
+  useEffect(() => {
+    threadEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [messages, streamingText]);
+
+  async function newChat() {
+    setSendError(null);
+    const { chat } = await createChat();
+    await refreshChats();
+    setActiveChatId(chat.id);
+  }
+
+  async function send() {
+    const content = draft.trim();
+    if (!content || streamingText !== null) {
+      return;
+    }
+    if (!selectedOption) {
+      setSendError("Önce bir model seçin. Model yoksa bir sağlayıcı ekleyin.");
+      return;
+    }
+
+    setSendError(null);
+    setDraft("");
+
+    let chatId = activeChatId;
+    if (!chatId) {
+      const { chat } = await createChat();
+      chatId = chat.id;
+      setActiveChatId(chat.id);
+    }
+
+    const optimistic: Message = {
+      id: `local-${Date.now()}`,
+      chatId,
+      role: "user",
+      content,
+      model: null,
+      createdAt: new Date().toISOString(),
+    };
+    setMessages((current) => [...current, optimistic]);
+    setStreamingText("");
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    try {
+      await sendMessage(
+        chatId,
+        { content, providerId: selectedOption.providerId, model: selectedOption.model },
+        (event) => {
+          if (event.type === "delta") {
+            setStreamingText((current) => (current ?? "") + event.text);
+          } else if (event.type === "error") {
+            setSendError(event.message);
+          }
+        },
+        controller.signal,
+      );
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setSendError(error instanceof Error ? error.message : "Mesaj gönderilemedi.");
+      }
+    } finally {
+      abortRef.current = null;
+      setStreamingText(null);
+      await loadMessages(chatId);
+      await refreshChats();
+    }
+  }
+
+  function stop() {
+    abortRef.current?.abort();
+  }
+
+  const noProviders = providers.length === 0;
+
+  return (
+    <div className="app">
+      <aside className="sidebar">
+        <div className="sidebar-head">
+          <strong>Çok Ajanlı Çalışma Alanı</strong>
+          <button type="button" className="ghost" onClick={() => setShowProviders((v) => !v)}>
+            {showProviders ? "Sohbete dön" : "Sağlayıcılar"}
+          </button>
+        </div>
+        <button type="button" className="new-chat" onClick={() => void newChat()}>
+          + Yeni sohbet
+        </button>
+        <ul className="chat-list">
+          {chats.map((chat) => (
+            <li key={chat.id}>
+              <button
+                type="button"
+                className={chat.id === activeChatId ? "chat-item active" : "chat-item"}
+                onClick={() => {
+                  setShowProviders(false);
+                  setActiveChatId(chat.id);
+                }}
+              >
+                <span>{chat.title}</span>
+                {chat.model && <small>{chat.model}</small>}
+              </button>
+            </li>
+          ))}
+        </ul>
+        <footer className="sidebar-foot">
+          <span className={`dot ${health ? "ok" : "bad"}`} />
+          {health ? "Arka uç hazır" : backendError ? "Arka uç kapalı" : "Bağlanıyor…"}
+        </footer>
+      </aside>
+
+      <main className="main">
+        {showProviders ? (
+          <ProvidersPanel
+            providers={providers}
+            defaults={defaults}
+            ollama={ollama}
+            onChanged={async () => {
+              await refreshProviders();
+              await refreshOllama();
+            }}
+          />
+        ) : (
+          <>
+            <header className="toolbar">
+              <label className="model-picker">
+                Model
+                <select
+                  value={selectedKey}
+                  onChange={(e) => setSelectedKey(e.target.value)}
+                  disabled={options.length === 0}
+                >
+                  {options.length === 0 && <option value="">Model yok</option>}
+                  {options.map((option) => (
+                    <option key={option.key} value={option.key}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </header>
+
+            {noProviders && (
+              <div className="empty-state">
+                <h2>Henüz model sağlayıcısı yok</h2>
+                <p>
+                  Yerel bir model için Ollama, bulut için OpenAI uyumlu bir API ekleyin.
+                </p>
+                <button type="button" onClick={() => setShowProviders(true)}>
+                  Sağlayıcı ekle
+                </button>
+              </div>
+            )}
+
+            {!noProviders && messages.length === 0 && streamingText === null && (
+              <div className="empty-state">
+                <h2>Yeni bir konuşma başlatın</h2>
+                <p>Model seçin ve mesajınızı yazın.</p>
+              </div>
+            )}
+
+            <div className="thread">
+              {messages.map((message) => (
+                <article key={message.id} className={`bubble ${message.role}`}>
+                  <div className="role">
+                    {message.role === "user" ? "Siz" : (message.model ?? "Asistan")}
+                  </div>
+                  <p>{message.content}</p>
+                </article>
+              ))}
+              {streamingText !== null && (
+                <article className="bubble assistant streaming">
+                  <div className="role">{selectedOption?.model ?? "Asistan"}</div>
+                  <p>{streamingText || "…"}</p>
+                </article>
+              )}
+              <div ref={threadEndRef} />
+            </div>
+
+            {sendError && <p className="error banner">{sendError}</p>}
+
+            <form
+              className="composer"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void send();
+              }}
+            >
+              <textarea
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void send();
+                  }
+                }}
+                placeholder="Mesajınızı yazın… (Enter gönderir, Shift+Enter yeni satır)"
+                rows={3}
+                disabled={noProviders}
+              />
+              {streamingText !== null ? (
+                <button type="button" className="ghost" onClick={stop}>
+                  Durdur
+                </button>
+              ) : (
+                <button type="submit" disabled={!draft.trim() || noProviders}>
+                  Gönder
+                </button>
+              )}
+            </form>
+          </>
+        )}
+      </main>
+    </div>
+  );
+}
+
+export default App;

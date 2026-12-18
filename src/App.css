@@ -1,0 +1,317 @@
+:root {
+  font-family: "Segoe UI", Inter, sans-serif;
+  font-size: 15px;
+  line-height: 1.5;
+  color: #e8edf5;
+  background: #0f141c;
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  overflow: hidden;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  border: 1px solid #2f4360;
+  background: #1a2536;
+  border-radius: 8px;
+  padding: 8px 14px;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+button.ghost {
+  background: transparent;
+}
+
+input,
+select,
+textarea {
+  background: #0f1622;
+  border: 1px solid #2a3b52;
+  border-radius: 8px;
+  padding: 8px 10px;
+  width: 100%;
+}
+
+a {
+  color: #8fc7ff;
+}
+
+.muted {
+  color: #8796ab;
+}
+
+.small {
+  font-size: 0.82rem;
+}
+
+.error {
+  color: #f0b4b4;
+}
+
+.banner {
+  margin: 0 20px 8px;
+  padding: 10px 12px;
+  background: rgba(210, 101, 101, 0.12);
+  border-radius: 8px;
+}
+
+/* Düzen */
+
+.app {
+  display: grid;
+  grid-template-columns: 260px 1fr;
+  height: 100vh;
+}
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  background: #0b1018;
+  border-right: 1px solid #1d2a3c;
+  min-height: 0;
+}
+
+.sidebar-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.new-chat {
+  background: #1f4f8a;
+  border-color: #2e6bb8;
+}
+
+.chat-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  flex: 1;
+  display: grid;
+  gap: 4px;
+}
+
+.chat-item {
+  width: 100%;
+  text-align: left;
+  display: grid;
+  gap: 2px;
+  border-color: transparent;
+  background: transparent;
+  padding: 8px 10px;
+}
+
+.chat-item small {
+  color: #8796ab;
+}
+
+.chat-item.active {
+  background: #17243a;
+  border-color: #2a3b52;
+}
+
+.sidebar-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #8796ab;
+  font-size: 0.85rem;
+}
+
+.dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #d0a24a;
+}
+
+.dot.ok {
+  background: #3dbe7a;
+}
+
+.dot.bad {
+  background: #d26565;
+}
+
+.main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.toolbar {
+  padding: 14px 20px;
+  border-bottom: 1px solid #1d2a3c;
+}
+
+.model-picker {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 480px;
+}
+
+.empty-state {
+  margin: auto;
+  padding: 40px 20px;
+  text-align: center;
+  display: grid;
+  gap: 10px;
+  justify-items: center;
+}
+
+.empty-state p {
+  color: #8796ab;
+}
+
+.thread {
+  flex: 1;
+  padding: 20px;
+  display: grid;
+  gap: 14px;
+  align-content: start;
+}
+
+.bubble {
+  max-width: 760px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: #141d2c;
+  border: 1px solid #1f2d42;
+}
+
+.bubble.user {
+  justify-self: end;
+  background: #173153;
+  border-color: #24487a;
+}
+
+.bubble p {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.bubble .role {
+  font-size: 0.78rem;
+  color: #8796ab;
+  margin-bottom: 4px;
+}
+
+.bubble.streaming p {
+  opacity: 0.9;
+}
+
+.composer {
+  display: flex;
+  gap: 10px;
+  padding: 14px 20px 20px;
+  border-top: 1px solid #1d2a3c;
+  align-items: flex-end;
+}
+
+.composer textarea {
+  resize: vertical;
+  min-height: 64px;
+}
+
+.composer button {
+  min-width: 96px;
+  height: 42px;
+}
+
+/* Sağlayıcı paneli */
+
+.panel {
+  padding: 24px;
+  display: grid;
+  gap: 16px;
+  max-width: 720px;
+}
+
+.ollama-note {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #2a3b52;
+}
+
+.ollama-note.ok {
+  border-color: #2b6b4c;
+  background: rgba(61, 190, 122, 0.08);
+}
+
+.ollama-note.warn {
+  border-color: #6b5a2b;
+  background: rgba(208, 162, 74, 0.08);
+}
+
+.provider-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.provider-list li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid #1f2d42;
+  border-radius: 10px;
+  background: #121a27;
+}
+
+.provider-form {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid #1f2d42;
+  border-radius: 12px;
+}
+
+.provider-form label {
+  display: grid;
+  gap: 6px;
+  font-size: 0.9rem;
+  color: #b7c3d4;
+}
+
+.provider-form button {
+  justify-self: start;
+}
