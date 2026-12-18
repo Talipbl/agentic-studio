@@ -26,9 +26,9 @@ import {
   type ToolName,
 } from "./api";
 import { AgentsPanel } from "./components/AgentsPanel";
+import { AgentGridStudio } from "./components/AgentGridStudio";
 import { CliToolsPanel } from "./components/CliToolsPanel";
 import { ComparePanel } from "./components/ComparePanel";
-import { OrchestratorPanel } from "./components/OrchestratorPanel";
 import { ProvidersPanel } from "./components/ProvidersPanel";
 import { WorkflowsPanel } from "./components/WorkflowsPanel";
 import "./App.css";
@@ -422,7 +422,7 @@ function App() {
 
       <main className="main">
         {panelView === "orchestrator" ? (
-          <OrchestratorPanel
+          <AgentGridStudio
             agents={agents}
             cliTools={cliTools}
             modelOptions={options}
