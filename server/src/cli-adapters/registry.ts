@@ -1,0 +1,39 @@
+import type { CliToolAdapter, CliToolStatus } from "./types.ts";
+
+const adapters = new Map<string, CliToolAdapter>();
+
+export function registerAdapter(adapter: CliToolAdapter): void {
+  adapters.set(adapter.id, adapter);
+}
+
+export function listAdapters(): CliToolAdapter[] {
+  return Array.from(adapters.values());
+}
+
+export function getAdapter(id: string): CliToolAdapter | null {
+  return adapters.get(id) ?? null;
+}
+
+export async function getAllAdapterStatuses(): Promise<CliToolStatus[]> {
+  return Promise.all(
+    listAdapters().map(async (adapter) => {
+      try {
+        return await adapter.checkStatus();
+      } catch (error) {
+        return {
+          id: adapter.id,
+          name: adapter.name,
+          description: adapter.description,
+          binary: adapter.binary,
+          optional: adapter.optional,
+          state: "missing",
+          installed: false,
+          authenticated: false,
+          detail: error instanceof Error ? error.message : "Durum kontrol edilemedi.",
+          loginHint: adapter.loginHint,
+          binaryPath: null,
+        };
+      }
+    }),
+  );
+}

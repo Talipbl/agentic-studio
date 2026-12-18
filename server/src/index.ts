@@ -37,6 +37,7 @@ import {
 } from "./agents.ts";
 import { executeTool, getToolDefinitions, isRiskyTool } from "./tools.ts";
 import { describeApproval, requestApproval, resolveApproval } from "./approvals.ts";
+import { getAdapter, getAllAdapterStatuses } from "./cli-adapters/registry.ts";
 
 const host = process.env.MAR_HOST ?? "127.0.0.1";
 const port = Number(process.env.MAR_PORT ?? "47821");
@@ -159,6 +160,50 @@ app.post("/approvals/:id", async (c) => {
   }
   const found = resolveApproval(c.req.param("id"), body.approved);
   return found ? c.json({ ok: true }) : notFound(c, "Bekleyen onay isteği bulunamadı.");
+});
+
+// ---- Oturumlu CLI araçları ----
+
+app.get("/cli-tools", async (c) => {
+  return c.json({ tools: await getAllAdapterStatuses() });
+});
+
+app.post("/cli-tools/:id/run", async (c) => {
+  const adapter = getAdapter(c.req.param("id"));
+  if (!adapter) {
+    return notFound(c, "Oturumlu araç bulunamadı.");
+  }
+
+  const body = await c.req.json<{ prompt?: unknown; workspaceDir?: unknown }>().catch(() => null);
+  const prompt = typeof body?.prompt === "string" ? body.prompt.trim() : "";
+  if (!prompt) {
+    throw new HttpError(400, "Görev metni boş olamaz.");
+  }
+  const workspaceDir =
+    typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
+      ? body.workspaceDir.trim()
+      : process.cwd();
+
+  return streamSSE(c, async (stream) => {
+    const send = (payload: Record<string, unknown>) =>
+      stream.writeSSE({ data: JSON.stringify(payload) });
+
+    try {
+      for await (const event of adapter.run({
+        prompt,
+        workspaceDir,
+        signal: c.req.raw.signal,
+      })) {
+        await send(event);
+      }
+    } catch (error) {
+      if (c.req.raw.signal.aborted) {
+        return;
+      }
+      const message = error instanceof Error ? error.message : "Bilinmeyen hata.";
+      await send({ type: "error", message });
+    }
+  });
 });
 
 // ---- Sohbetler ----
