@@ -266,3 +266,275 @@ export async function runSequentialWorkflow(
   });
   return runId;
 }
+
+function extractDelegatedTasks(
+  managerOutput: string,
+  specialists: WorkflowStep[],
+  originalInput: string,
+): Map<string, string> {
+  const result = new Map<string, string>();
+  const jsonMatch = managerOutput.match(/\{[\s\S]*\}/);
+  if (jsonMatch) {
+    try {
+      const parsed = JSON.parse(jsonMatch[0]) as {
+        tasks?: Array<{ specialist?: unknown; prompt?: unknown }>;
+      };
+      if (Array.isArray(parsed.tasks)) {
+        for (const item of parsed.tasks) {
+          const specName = typeof item.specialist === "string" ? item.specialist.trim().toLowerCase() : "";
+          const taskPrompt = typeof item.prompt === "string" ? item.prompt.trim() : "";
+          if (!specName || !taskPrompt) {
+            continue;
+          }
+          const matched = specialists.find(
+            (s) => s.name.toLowerCase() === specName || s.name.toLowerCase().includes(specName),
+          );
+          if (matched && !result.has(matched.id)) {
+            result.set(matched.id, taskPrompt);
+          }
+        }
+      }
+    } catch {
+      // Düz metin yedeğine düş.
+    }
+  }
+
+  for (const spec of specialists) {
+    if (!result.has(spec.id)) {
+      result.set(
+        spec.id,
+        [
+          `Ana görev:\n${originalInput}`,
+          `Yöneticinin görev planı:\n${managerOutput}`,
+          `Uzmanlık alanın (${spec.name}):\n${spec.instruction || "Kendi uzmanlık alanından katkı ver."}`,
+        ].join("\n\n---\n\n"),
+      );
+    }
+  }
+
+  return result;
+}
+
+export async function runTeamWorkflow(
+  db: AppDatabase,
+  workflow: WorkflowView,
+  options: RunOptions,
+  onEvent: (event: WorkflowRunEvent) => Promise<void>,
+): Promise<string> {
+  const [manager, ...specialists] = workflow.steps;
+  if (!manager || specialists.length < 2) {
+    throw new Error("Takım kipi için 1 yönetici ve en az 2 uzman adım gereklidir.");
+  }
+
+  const managerTargetLabel = describeStepTarget(db, manager);
+  const planned = [
+    {
+      stepName: `${manager.name} — Görev bölme`,
+      targetType: manager.targetType,
+      targetLabel: managerTargetLabel,
+    },
+    ...specialists.map((spec) => ({
+      stepName: `Uzman: ${spec.name}`,
+      targetType: spec.targetType,
+      targetLabel: describeStepTarget(db, spec),
+    })),
+    {
+      stepName: `${manager.name} — Sonuç birleştirme`,
+      targetType: manager.targetType,
+      targetLabel: managerTargetLabel,
+    },
+  ];
+
+  const { runId, stepIds } = createRunRecord(
+    db,
+    workflow,
+    options.input,
+    options.workspaceDir,
+    planned,
+  );
+
+  await onEvent({
+    type: "run_start",
+    runId,
+    workflowId: workflow.id,
+    workflowName: workflow.name,
+    mode: workflow.mode,
+    steps: planned.map((item, stepIndex) => ({ stepIndex, ...item })),
+  });
+
+  const cancelRun = async (partial: string) => {
+    markRemainingStepsCancelled(db, runId);
+    markRunFinished(db, runId, "cancelled", partial, "Akış kullanıcı tarafından iptal edildi.");
+    await onEvent({
+      type: "run_done",
+      runId,
+      status: "cancelled",
+      finalOutput: partial,
+      error: "Akış kullanıcı tarafından iptal edildi.",
+    });
+    return runId;
+  };
+
+  // 1. Yönetici görevi böler
+  const specialistCatalog = specialists
+    .map((s) => `- ${s.name}: ${s.instruction || "Uzman"}`)
+    .join("\n");
+  const planPrompt = [
+    `Ana görev:\n${options.input}`,
+    `Takımındaki uzmanlar:\n${specialistCatalog}`,
+    `Görevi bu uzmanlara böl. Mümkünse aşağıdaki JSON biçiminde yanıt ver:\n{"tasks": [{"specialist": "Uzman Adı", "prompt": "Uzmana özel alt görev"}]}`,
+  ].join("\n\n");
+
+  markStepRunning(db, stepIds[0], planPrompt);
+  await onEvent({
+    type: "step_start",
+    runId,
+    stepIndex: 0,
+    stepName: planned[0].stepName,
+    targetLabel: planned[0].targetLabel,
+  });
+
+  let managerPlan = "";
+  try {
+    managerPlan = await executeStepTarget(
+      db,
+      manager,
+      planPrompt,
+      options.workspaceDir,
+      options.signal,
+      options.fallbackModel,
+      async (text) => {
+        await onEvent({ type: "step_delta", runId, stepIndex: 0, text });
+      },
+    );
+    if (options.signal.aborted) {
+      return cancelRun(managerPlan);
+    }
+    markStepFinished(db, stepIds[0], "completed", managerPlan);
+    await onEvent({ type: "step_done", runId, stepIndex: 0, output: managerPlan });
+  } catch (error) {
+    if (options.signal.aborted) {
+      return cancelRun(managerPlan);
+    }
+    const message = error instanceof Error ? error.message : "Yönetici adımı başarısız oldu.";
+    markStepFinished(db, stepIds[0], "failed", managerPlan, message);
+    markRunFinished(db, runId, "failed", managerPlan, message);
+    await onEvent({ type: "step_error", runId, stepIndex: 0, message });
+    await onEvent({ type: "run_done", runId, status: "failed", finalOutput: managerPlan, error: message });
+    return runId;
+  }
+
+  // 2. Uzmanlar alt görevlerini paralel yürütür
+  const delegated = extractDelegatedTasks(managerPlan, specialists, options.input);
+  const specialistResults: Array<{ name: string; output: string }> = new Array(specialists.length);
+  let specialistError: string | null = null;
+
+  await Promise.all(
+    specialists.map(async (spec, idx) => {
+      const stepIndex = idx + 1;
+      const stepId = stepIds[stepIndex];
+      const specPrompt = delegated.get(spec.id) ?? options.input;
+
+      markStepRunning(db, stepId, specPrompt);
+      await onEvent({
+        type: "step_start",
+        runId,
+        stepIndex,
+        stepName: planned[stepIndex].stepName,
+        targetLabel: planned[stepIndex].targetLabel,
+      });
+
+      let partial = "";
+      try {
+        const output = await executeStepTarget(
+          db,
+          spec,
+          specPrompt,
+          options.workspaceDir,
+          options.signal,
+          options.fallbackModel,
+          async (text) => {
+            partial += text;
+            await onEvent({ type: "step_delta", runId, stepIndex, text });
+          },
+        );
+        if (options.signal.aborted) {
+          markStepFinished(db, stepId, "cancelled", partial, "İptal edildi.");
+          return;
+        }
+        markStepFinished(db, stepId, "completed", output);
+        specialistResults[idx] = { name: spec.name, output };
+        await onEvent({ type: "step_done", runId, stepIndex, output });
+      } catch (error) {
+        if (options.signal.aborted) {
+          markStepFinished(db, stepId, "cancelled", partial, "İptal edildi.");
+          return;
+        }
+        const message = error instanceof Error ? error.message : "Uzman adımı başarısız oldu.";
+        specialistError = specialistError ?? `${spec.name}: ${message}`;
+        markStepFinished(db, stepId, "failed", partial, message);
+        specialistResults[idx] = { name: spec.name, output: `[Hata: ${message}]` };
+        await onEvent({ type: "step_error", runId, stepIndex, message });
+      }
+    }),
+  );
+
+  if (options.signal.aborted) {
+    return cancelRun("");
+  }
+
+  // 3. Yönetici uzman çıktılarını birleştirir
+  const synthIndex = specialists.length + 1;
+  const synthStepId = stepIds[synthIndex];
+  const combinedSpecialistText = specialistResults
+    .filter(Boolean)
+    .map((item) => `### ${item.name}\n${item.output}`)
+    .join("\n\n");
+  const synthPrompt = [
+    `Ana görev:\n${options.input}`,
+    `Uzmanlardan gelen sonuçlar:\n${combinedSpecialistText}`,
+    `Tüm uzman çıktılarını çelişkileri gidererek tek, tutarlı ve uygulanabilir bir final yanıtında birleştir.`,
+  ].join("\n\n---\n\n");
+
+  markStepRunning(db, synthStepId, synthPrompt);
+  await onEvent({
+    type: "step_start",
+    runId,
+    stepIndex: synthIndex,
+    stepName: planned[synthIndex].stepName,
+    targetLabel: planned[synthIndex].targetLabel,
+  });
+
+  let finalOutput = "";
+  try {
+    finalOutput = await executeStepTarget(
+      db,
+      manager,
+      synthPrompt,
+      options.workspaceDir,
+      options.signal,
+      options.fallbackModel,
+      async (text) => {
+        await onEvent({ type: "step_delta", runId, stepIndex: synthIndex, text });
+      },
+    );
+    if (options.signal.aborted) {
+      return cancelRun(finalOutput);
+    }
+    markStepFinished(db, synthStepId, "completed", finalOutput);
+    await onEvent({ type: "step_done", runId, stepIndex: synthIndex, output: finalOutput });
+    markRunFinished(db, runId, "completed", finalOutput, specialistError);
+    await onEvent({ type: "run_done", runId, status: "completed", finalOutput });
+  } catch (error) {
+    if (options.signal.aborted) {
+      return cancelRun(finalOutput);
+    }
+    const message = error instanceof Error ? error.message : "Birleştirme adımı başarısız oldu.";
+    markStepFinished(db, synthStepId, "failed", finalOutput, message);
+    markRunFinished(db, runId, "failed", finalOutput, message);
+    await onEvent({ type: "step_error", runId, stepIndex: synthIndex, message });
+    await onEvent({ type: "run_done", runId, status: "failed", finalOutput, error: message });
+  }
+
+  return runId;
+}

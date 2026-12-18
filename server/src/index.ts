@@ -46,7 +46,7 @@ import {
   seedDefaultWorkflows,
   updateWorkflow,
 } from "./workflows.ts";
-import { runSequentialWorkflow } from "./workflow-runner.ts";
+import { runSequentialWorkflow, runTeamWorkflow } from "./workflow-runner.ts";
 
 const host = process.env.MAR_HOST ?? "127.0.0.1";
 const port = Number(process.env.MAR_PORT ?? "47821");
@@ -367,7 +367,8 @@ app.post("/workflows/:id/run", async (c) => {
     const send = (payload: Record<string, unknown>) =>
       stream.writeSSE({ data: JSON.stringify(payload) });
 
-    await runSequentialWorkflow(
+    const runner = workflow.mode === "team" ? runTeamWorkflow : runSequentialWorkflow;
+    await runner(
       db,
       workflow,
       {
