@@ -107,6 +107,12 @@ export type StreamEvent =
   | { type: "done"; message: Message }
   | { type: "error"; message: string };
 
+export type CompareEvent =
+  | { type: "tool_delta"; toolId: string; text: string }
+  | { type: "tool_done"; toolId: string; exitCode: number; output: string; durationMs: number }
+  | { type: "tool_error"; toolId: string; message: string; durationMs: number }
+  | { type: "compare_done" };
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${BACKEND_URL}${path}`, {
     ...init,
@@ -254,6 +260,48 @@ export async function sendMessage(
       for (const line of block.split("\n")) {
         if (line.startsWith("data:")) {
           onEvent(JSON.parse(line.slice(5).trim()) as StreamEvent);
+        }
+      }
+      boundary = buffer.indexOf("\n\n");
+    }
+  }
+}
+
+export async function runCliCompare(
+  payload: { prompt: string; toolIds: [string, string]; workspaceDir?: string },
+  onEvent: (event: CompareEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await fetch(`${BACKEND_URL}/cli-tools/compare`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!response.ok || !response.body) {
+    const data = (await response.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(data?.error ?? `Karşılaştırma başlatılamadı (${response.status}).`);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) {
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+
+    let boundary = buffer.indexOf("\n\n");
+    while (boundary !== -1) {
+      const block = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      for (const line of block.split("\n")) {
+        if (line.startsWith("data:")) {
+          onEvent(JSON.parse(line.slice(5).trim()) as CompareEvent);
         }
       }
       boundary = buffer.indexOf("\n\n");

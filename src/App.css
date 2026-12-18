@@ -521,3 +521,50 @@ button.primary {
 .hint-line {
   color: #ecc97a;
 }
+
+.panel-wide {
+  max-width: 1120px;
+}
+
+.compare-controls {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.compare-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+.compare-card {
+  border: 1px solid #1f2d42;
+  border-radius: 12px;
+  background: #121a27;
+  padding: 14px;
+  display: grid;
+  gap: 10px;
+  align-content: start;
+}
+
+.compare-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.compare-output {
+  margin: 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: #0a1019;
+  font-family: Consolas, monospace;
+  font-size: 0.85rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+  min-height: 180px;
+  max-height: 440px;
+  overflow-y: auto;
+}

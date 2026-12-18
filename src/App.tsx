@@ -27,11 +27,12 @@ import {
 } from "./api";
 import { AgentsPanel } from "./components/AgentsPanel";
 import { CliToolsPanel } from "./components/CliToolsPanel";
+import { ComparePanel } from "./components/ComparePanel";
 import { ProvidersPanel } from "./components/ProvidersPanel";
 import "./App.css";
 
 type ChoiceOption = ModelChoice & { key: string; label: string };
-type PanelView = "chat" | "providers" | "agents" | "cli-tools";
+type PanelView = "chat" | "providers" | "agents" | "cli-tools" | "compare";
 type ToolActivity = {
   id: string;
   name: ToolName;
@@ -355,6 +356,13 @@ function App() {
           >
             Oturumlu araçlar
           </button>
+          <button
+            type="button"
+            className={panelView === "compare" ? "nav-btn active" : "nav-btn ghost"}
+            onClick={() => setPanelView((v) => (v === "compare" ? "chat" : "compare"))}
+          >
+            Karşılaştır
+          </button>
         </div>
         <button
           type="button"
@@ -415,6 +423,12 @@ function App() {
               setSelectedCliToolId(toolId);
               setPanelView("chat");
             }}
+          />
+        ) : panelView === "compare" ? (
+          <ComparePanel
+            tools={cliTools}
+            workspaceDir={workspaceDir}
+            onWorkspaceChange={setWorkspaceDir}
           />
         ) : (
           <>

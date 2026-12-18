@@ -168,6 +168,83 @@ app.get("/cli-tools", async (c) => {
   return c.json({ tools: await getAllAdapterStatuses() });
 });
 
+app.post("/cli-tools/compare", async (c) => {
+  const body = await c.req
+    .json<{ prompt?: unknown; toolIds?: unknown; workspaceDir?: unknown }>()
+    .catch(() => null);
+  const prompt = typeof body?.prompt === "string" ? body.prompt.trim() : "";
+  if (!prompt) {
+    throw new HttpError(400, "Görev metni boş olamaz.");
+  }
+  if (!Array.isArray(body?.toolIds) || body.toolIds.length !== 2) {
+    throw new HttpError(400, "Karşılaştırma için iki araç seçilmelidir.");
+  }
+
+  const adapters = body.toolIds.map((id) => {
+    const adapter = typeof id === "string" ? getAdapter(id) : null;
+    if (!adapter) {
+      throw new HttpError(400, `Oturumlu araç bulunamadı: ${String(id)}`);
+    }
+    return adapter;
+  });
+
+  const workspaceDir =
+    typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
+      ? body.workspaceDir.trim()
+      : process.cwd();
+
+  return streamSSE(c, async (stream) => {
+    const send = (payload: Record<string, unknown>) =>
+      stream.writeSSE({ data: JSON.stringify(payload) });
+
+    await Promise.all(
+      adapters.map(async (adapter) => {
+        const startedAt = Date.now();
+        try {
+          for await (const event of adapter.run({
+            prompt,
+            workspaceDir,
+            signal: c.req.raw.signal,
+          })) {
+            if (event.type === "delta") {
+              await send({ type: "tool_delta", toolId: adapter.id, text: event.text });
+            } else if (event.type === "done") {
+              await send({
+                type: "tool_done",
+                toolId: adapter.id,
+                exitCode: event.exitCode,
+                output: event.output,
+                durationMs: Date.now() - startedAt,
+              });
+            } else if (event.type === "error") {
+              await send({
+                type: "tool_error",
+                toolId: adapter.id,
+                message: event.message,
+                durationMs: Date.now() - startedAt,
+              });
+            }
+          }
+        } catch (error) {
+          if (c.req.raw.signal.aborted) {
+            return;
+          }
+          await send({
+            type: "tool_error",
+            toolId: adapter.id,
+            message: error instanceof Error ? error.message : "Bilinmeyen hata.",
+            durationMs: Date.now() - startedAt,
+          });
+        }
+      }),
+    );
+
+    if (!c.req.raw.signal.aborted) {
+      await send({ type: "compare_done" });
+    }
+  });
+});
+
 app.post("/cli-tools/:id/run", async (c) => {
   const adapter = getAdapter(c.req.param("id"));
   if (!adapter) {
