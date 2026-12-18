@@ -230,6 +230,7 @@ type SendBody = {
   providerId?: unknown;
   model?: unknown;
   agentId?: unknown;
+  cliToolId?: unknown;
   workspaceDir?: unknown;
 };
 
@@ -243,6 +244,61 @@ app.post("/chats/:id/messages", async (c) => {
 
   const body = (await c.req.json<SendBody>().catch(() => null)) as SendBody | null;
   const content = typeof body?.content === "string" ? body.content.trim() : "";
+  const workspaceDir =
+    typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
+      ? body.workspaceDir.trim()
+      : process.cwd();
+
+  if (!content) {
+    throw new HttpError(400, "Mesaj boş olamaz.");
+  }
+
+  const cliToolId =
+    typeof body?.cliToolId === "string" && body.cliToolId.trim() ? body.cliToolId.trim() : null;
+
+  if (cliToolId) {
+    const adapter = getAdapter(cliToolId);
+    if (!adapter) {
+      throw new HttpError(400, "Seçilen oturumlu araç bulunamadı.");
+    }
+
+    const label = `${adapter.name} (oturumlu)`;
+    appendMessage(db, chatId, "user", content, null);
+    touchChat(db, chatId, null, label, content, null);
+
+    return streamSSE(c, async (stream) => {
+      const send = (payload: Record<string, unknown>) =>
+        stream.writeSSE({ data: JSON.stringify(payload) });
+
+      let answer = "";
+      try {
+        for await (const event of adapter.run({
+          prompt: content,
+          workspaceDir,
+          signal: c.req.raw.signal,
+        })) {
+          if (event.type === "delta") {
+            answer += event.text;
+            await send({ type: "delta", text: event.text });
+          } else if (event.type === "error") {
+            await send({ type: "error", message: event.message });
+            return;
+          }
+        }
+
+        const saved = appendMessage(db, chatId, "assistant", answer.trim() || "(Çıktı yok)", label);
+        touchChat(db, chatId, null, label, undefined, null);
+        await send({ type: "done", message: saved });
+      } catch (error) {
+        if (c.req.raw.signal.aborted) {
+          return;
+        }
+        const message = error instanceof Error ? error.message : "Bilinmeyen hata.";
+        await send({ type: "error", message });
+      }
+    });
+  }
+
   const agentId = typeof body?.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : null;
   const agent = agentId ? getAgent(db, agentId) : null;
   if (agentId && !agent) {
@@ -252,14 +308,7 @@ app.post("/chats/:id/messages", async (c) => {
   const providerId =
     (typeof body?.providerId === "string" && body.providerId.trim()) || agent?.providerId || "";
   const model = (typeof body?.model === "string" && body.model.trim()) || agent?.model || "";
-  const workspaceDir =
-    typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
-      ? body.workspaceDir.trim()
-      : process.cwd();
 
-  if (!content) {
-    throw new HttpError(400, "Mesaj boş olamaz.");
-  }
   if (!providerId || !model) {
     throw new HttpError(400, "Sağlayıcı ve model seçilmelidir.");
   }

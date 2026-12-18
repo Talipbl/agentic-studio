@@ -118,7 +118,7 @@ export function appendMessage(
 export function touchChat(
   db: AppDatabase,
   chatId: string,
-  providerId: string,
+  providerId: string | null,
   model: string,
   firstUserMessage?: string,
   agentId: string | null = null,
