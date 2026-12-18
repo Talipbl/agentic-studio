@@ -53,6 +53,20 @@ import {
   runSequentialWorkflow,
   runTeamWorkflow,
 } from "./workflow-runner.ts";
+import {
+  DOMAIN_LABELS,
+  TASK_DOMAINS,
+  createPreset,
+  deletePreset,
+  isTaskDomain,
+  listCapabilityProfiles,
+  listEvaluations,
+  listPresets,
+  rateEvaluation,
+  seedDefaultPresets,
+  upsertCapabilityProfile,
+  type CapabilityTargetType,
+} from "./capabilities.ts";
 
 const host = process.env.MAR_HOST ?? "127.0.0.1";
 const port = Number(process.env.MAR_PORT ?? "47821");
@@ -60,6 +74,7 @@ const dbPath = resolveDatabasePath();
 const db = openDatabase(dbPath);
 seedDefaultAgents(db);
 seedDefaultWorkflows(db);
+seedDefaultPresets(db);
 
 const app = new Hono();
 
@@ -411,6 +426,74 @@ app.get("/workflow-runs/:id", (c) => {
 app.post("/workflow-runs/:id/cancel", (c) => {
   const ok = cancelWorkflowRun(db, c.req.param("id"));
   return ok ? c.json({ ok: true }) : notFound(c, "Akış kaydı bulunamadı.");
+});
+
+// ---- Yetenek belleği, değerlendirmeler ve preset'ler ----
+
+app.get("/capabilities", (c) => {
+  const domainParam = c.req.query("domain");
+  const domain = domainParam && isTaskDomain(domainParam) ? domainParam : undefined;
+  return c.json({
+    profiles: listCapabilityProfiles(db, domain),
+    domains: TASK_DOMAINS,
+    domainLabels: DOMAIN_LABELS,
+  });
+});
+
+app.put("/capabilities", async (c) => {
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!body) {
+    throw new HttpError(400, "Geçersiz istek gövdesi.");
+  }
+  const targetType = body.targetType;
+  if (targetType !== "agent" && targetType !== "model" && targetType !== "cli") {
+    throw new HttpError(400, "Geçersiz targetType (agent | model | cli).");
+  }
+  const targetId = typeof body.targetId === "string" ? body.targetId.trim() : "";
+  const label = typeof body.label === "string" ? body.label.trim() : targetId;
+  if (!targetId || !isTaskDomain(body.domain)) {
+    throw new HttpError(400, "targetId ve geçerli domain gereklidir.");
+  }
+  const profile = upsertCapabilityProfile(db, {
+    targetType: targetType as CapabilityTargetType,
+    targetId,
+    model: typeof body.model === "string" ? body.model : "",
+    label,
+    domain: body.domain,
+    score: typeof body.score === "number" ? body.score : undefined,
+    managerNotes: typeof body.managerNotes === "string" ? body.managerNotes : undefined,
+  });
+  return c.json({ profile });
+});
+
+app.get("/evaluations", (c) => {
+  return c.json({ evaluations: listEvaluations(db) });
+});
+
+app.post("/evaluations/:id/rate", async (c) => {
+  const body = await c.req.json<{ rating?: unknown }>().catch(() => null);
+  if (!body || (body.rating !== 1 && body.rating !== -1)) {
+    throw new HttpError(400, "rating değeri 1 veya -1 olmalıdır.");
+  }
+  const updated = rateEvaluation(db, c.req.param("id"), body.rating);
+  return updated ? c.json(updated) : notFound(c, "Değerlendirme kaydı bulunamadı.");
+});
+
+app.get("/presets", (c) => {
+  return c.json({ presets: listPresets(db) });
+});
+
+app.post("/presets", async (c) => {
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!body) {
+    throw new HttpError(400, "Geçersiz istek gövdesi.");
+  }
+  return c.json({ preset: createPreset(db, body) }, 201);
+});
+
+app.delete("/presets/:id", (c) => {
+  const removed = deletePreset(db, c.req.param("id"));
+  return removed ? c.json({ ok: true }) : notFound(c, "Preset bulunamadı.");
 });
 
 app.get("/chats", (c) => {

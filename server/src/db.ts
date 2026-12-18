@@ -93,6 +93,55 @@ CREATE TABLE IF NOT EXISTS workflow_run_steps (
   finished_at TEXT,
   FOREIGN KEY (run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS capability_profiles (
+  id TEXT PRIMARY KEY,
+  target_type TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  label TEXT NOT NULL,
+  domain TEXT NOT NULL,
+  score REAL NOT NULL DEFAULT 0.6,
+  success_count INTEGER NOT NULL DEFAULT 0,
+  failure_count INTEGER NOT NULL DEFAULT 0,
+  avg_latency_ms INTEGER NOT NULL DEFAULT 0,
+  user_thumbs_up INTEGER NOT NULL DEFAULT 0,
+  user_thumbs_down INTEGER NOT NULL DEFAULT 0,
+  override_count INTEGER NOT NULL DEFAULT 0,
+  manager_notes TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(target_type, target_id, model, domain)
+);
+
+CREATE TABLE IF NOT EXISTS task_evaluations (
+  id TEXT PRIMARY KEY,
+  session_id TEXT,
+  domain TEXT NOT NULL,
+  task_summary TEXT NOT NULL,
+  target_type TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  target_label TEXT NOT NULL,
+  success INTEGER NOT NULL,
+  latency_ms INTEGER NOT NULL,
+  user_rating INTEGER,
+  was_overridden INTEGER NOT NULL DEFAULT 0,
+  manager_note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS orchestrator_presets (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  preferred_channel TEXT NOT NULL DEFAULT 'auto',
+  preferred_cli_tool_id TEXT,
+  preferred_agent_id TEXT,
+  preferred_provider_id TEXT,
+  preferred_model TEXT,
+  allowed_channels_json TEXT NOT NULL DEFAULT '["cli","agent","model"]',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 `;
 
 export function resolveDatabasePath(): string {
@@ -113,7 +162,7 @@ export function openDatabase(dbPath = resolveDatabasePath()): AppDatabase {
   db.prepare(
     `INSERT INTO settings (key, value) VALUES (?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
-  ).run("schema_version", "3");
+  ).run("schema_version", "4");
   return db;
 }
 
