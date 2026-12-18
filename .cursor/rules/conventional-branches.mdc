@@ -1,0 +1,42 @@
+---
+description: Conventional Branch kuralları (dal adlandırma)
+alwaysApply: true
+---
+
+# Conventional Branch
+
+Format: `feature/<short-name>` · `fix/<short-name>` · `chore/<short-name>`
+
+Kısa ad: küçük harf, kelimeler `-` ile ayrılır. `main` korunur; bir dal ≈ bir amaç; bitince PR veya merge → `main`.
+Jira/spec numarası varsa `feature/rag-<no>-<short-name>` kullanılabilir.
+
+## İzinli type’lar
+
+| type | Ne zaman |
+|------|----------|
+| `feature` | Yeni özellik |
+| `fix` | Hata düzeltme |
+| `hotfix` | `main` üzerindeki acil düzeltme |
+| `release` | Sürüm hazırlığı |
+| `chore` | Bakım, tooling, kurallar |
+| `docs` | Sadece doküman |
+| `refactor` | Davranış değişmeyen yapısal değişiklik |
+| `trivial` | Küçük, dar düzeltme |
+
+## Örnekler
+
+```text
+feature/agent-grid-studio
+feature/rag-35-local-rag-index
+fix/cli-stream-timeout
+chore/git-rules
+```
+
+## Yapma
+
+```text
+❌ Feature/AgentGrid
+❌ my-branch
+❌ fix
+❌ feature/grid_and_rag_and_cli_and_tests
+```
