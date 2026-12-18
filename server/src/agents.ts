@@ -1,0 +1,204 @@
+import { randomUUID } from "node:crypto";
+import type { AppDatabase } from "./db.ts";
+import { HttpError } from "./providers.ts";
+
+export const TOOL_NAMES = ["read_file", "write_file", "search_dir", "run_terminal"] as const;
+export type ToolName = (typeof TOOL_NAMES)[number];
+
+export type ToolInfo = {
+  name: ToolName;
+  label: string;
+  description: string;
+  requiresApproval: boolean;
+};
+
+export const AVAILABLE_TOOLS: ToolInfo[] = [
+  {
+    name: "read_file",
+    label: "Dosya oku",
+    description: "Çalışma klasöründeki bir dosyanın içeriğini okur.",
+    requiresApproval: false,
+  },
+  {
+    name: "search_dir",
+    label: "Klasör ara",
+    description: "Çalışma klasöründe dosya listeler veya metin arar.",
+    requiresApproval: false,
+  },
+  {
+    name: "write_file",
+    label: "Dosya yaz",
+    description: "Çalışma klasöründe dosya oluşturur veya günceller (onay gerektirir).",
+    requiresApproval: true,
+  },
+  {
+    name: "run_terminal",
+    label: "Terminal",
+    description: "Çalışma klasöründe kabuk komutu çalıştırır (onay gerektirir).",
+    requiresApproval: true,
+  },
+];
+
+export type AgentView = {
+  id: string;
+  name: string;
+  role: string;
+  systemPrompt: string;
+  providerId: string | null;
+  model: string | null;
+  tools: ToolName[];
+  createdAt: string;
+};
+
+type AgentRow = {
+  id: string;
+  name: string;
+  role: string;
+  system_prompt: string;
+  provider_id: string | null;
+  model: string | null;
+  tools_json: string;
+  created_at: string;
+};
+
+function isToolName(value: unknown): value is ToolName {
+  return typeof value === "string" && (TOOL_NAMES as readonly string[]).includes(value);
+}
+
+function parseTools(json: string): ToolName[] {
+  try {
+    const parsed = JSON.parse(json) as unknown;
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed.filter(isToolName);
+  } catch {
+    return [];
+  }
+}
+
+function toAgent(row: AgentRow): AgentView {
+  return {
+    id: row.id,
+    name: row.name,
+    role: row.role,
+    systemPrompt: row.system_prompt,
+    providerId: row.provider_id,
+    model: row.model,
+    tools: parseTools(row.tools_json),
+    createdAt: row.created_at,
+  };
+}
+
+export function listAgents(db: AppDatabase): AgentView[] {
+  const rows = db
+    .prepare(
+      `SELECT id, name, role, system_prompt, provider_id, model, tools_json, created_at
+       FROM agents ORDER BY created_at ASC, rowid ASC`,
+    )
+    .all() as AgentRow[];
+  return rows.map(toAgent);
+}
+
+export function getAgent(db: AppDatabase, id: string): AgentView | null {
+  const row = db
+    .prepare(
+      `SELECT id, name, role, system_prompt, provider_id, model, tools_json, created_at
+       FROM agents WHERE id = ?`,
+    )
+    .get(id) as AgentRow | undefined;
+  return row ? toAgent(row) : null;
+}
+
+export type AgentInput = {
+  name?: unknown;
+  role?: unknown;
+  systemPrompt?: unknown;
+  providerId?: unknown;
+  model?: unknown;
+  tools?: unknown;
+};
+
+function validateInput(db: AppDatabase, input: AgentInput) {
+  const name = typeof input.name === "string" ? input.name.trim() : "";
+  if (!name) {
+    throw new HttpError(400, "Ajan adı gereklidir.");
+  }
+
+  const role = typeof input.role === "string" ? input.role.trim() : "";
+  if (!role) {
+    throw new HttpError(400, "Ajan rolü gereklidir.");
+  }
+
+  const systemPrompt = typeof input.systemPrompt === "string" ? input.systemPrompt.trim() : "";
+
+  const providerId =
+    typeof input.providerId === "string" && input.providerId.trim() ? input.providerId.trim() : null;
+  if (providerId) {
+    const exists = db.prepare("SELECT 1 FROM providers WHERE id = ?").get(providerId);
+    if (!exists) {
+      throw new HttpError(400, "Seçilen sağlayıcı bulunamadı.");
+    }
+  }
+
+  const model = typeof input.model === "string" && input.model.trim() ? input.model.trim() : null;
+
+  let tools: ToolName[] = [];
+  if (input.tools !== undefined) {
+    if (!Array.isArray(input.tools)) {
+      throw new HttpError(400, "Araç listesi dizi olmalıdır.");
+    }
+    const invalid = input.tools.find((item) => !isToolName(item));
+    if (invalid !== undefined) {
+      throw new HttpError(400, `Geçersiz araç adı: ${String(invalid)}`);
+    }
+    tools = Array.from(new Set(input.tools as ToolName[]));
+  }
+
+  return { name, role, systemPrompt, providerId, model, tools };
+}
+
+export function createAgent(db: AppDatabase, input: AgentInput): AgentView {
+  const data = validateInput(db, input);
+  const id = randomUUID();
+  db.prepare(
+    `INSERT INTO agents (id, name, role, system_prompt, provider_id, model, tools_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    data.name,
+    data.role,
+    data.systemPrompt,
+    data.providerId,
+    data.model,
+    JSON.stringify(data.tools),
+  );
+  return getAgent(db, id)!;
+}
+
+export function updateAgent(db: AppDatabase, id: string, input: AgentInput): AgentView | null {
+  if (!getAgent(db, id)) {
+    return null;
+  }
+  const data = validateInput(db, input);
+  db.prepare(
+    `UPDATE agents
+     SET name = ?, role = ?, system_prompt = ?, provider_id = ?, model = ?, tools_json = ?
+     WHERE id = ?`,
+  ).run(
+    data.name,
+    data.role,
+    data.systemPrompt,
+    data.providerId,
+    data.model,
+    JSON.stringify(data.tools),
+    id,
+  );
+  return getAgent(db, id);
+}
+
+export function deleteAgent(db: AppDatabase, id: string): boolean {
+  db.prepare("UPDATE chats SET agent_id = NULL WHERE agent_id = ?").run(id);
+  const result = db.prepare("DELETE FROM agents WHERE id = ?").run(id);
+  return Number(result.changes) > 0;
+}

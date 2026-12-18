@@ -50,6 +50,31 @@ export type OllamaStatus = {
 
 export type ModelChoice = { providerId: string; model: string };
 
+export type ToolName = "read_file" | "write_file" | "search_dir" | "run_terminal";
+
+export type ToolInfo = {
+  name: ToolName;
+  label: string;
+  description: string;
+  requiresApproval: boolean;
+};
+
+export type Agent = {
+  id: string;
+  name: string;
+  role: string;
+  systemPrompt: string;
+  providerId: string | null;
+  model: string | null;
+  tools: ToolName[];
+  createdAt: string;
+};
+
+export type AgentsResponse = {
+  agents: Agent[];
+  availableTools: ToolInfo[];
+};
+
 export type StreamEvent =
   | { type: "delta"; text: string }
   | { type: "done"; message: Message }
@@ -96,6 +121,39 @@ export function fetchModels(providerId: string): Promise<{ models: string[] }> {
 
 export function fetchOllamaStatus(): Promise<OllamaStatus> {
   return request("/ollama/status");
+}
+
+export function fetchAgents(): Promise<AgentsResponse> {
+  return request("/agents");
+}
+
+export function createAgent(input: {
+  name: string;
+  role: string;
+  systemPrompt: string;
+  providerId?: string | null;
+  model?: string | null;
+  tools: ToolName[];
+}): Promise<{ agent: Agent }> {
+  return request("/agents", { method: "POST", body: JSON.stringify(input) });
+}
+
+export function updateAgent(
+  id: string,
+  input: {
+    name: string;
+    role: string;
+    systemPrompt: string;
+    providerId?: string | null;
+    model?: string | null;
+    tools: ToolName[];
+  },
+): Promise<{ agent: Agent }> {
+  return request(`/agents/${id}`, { method: "PUT", body: JSON.stringify(input) });
+}
+
+export function deleteAgent(id: string): Promise<{ ok: boolean }> {
+  return request(`/agents/${id}`, { method: "DELETE" });
 }
 
 export function fetchChats(): Promise<{ chats: ChatSummary[] }> {

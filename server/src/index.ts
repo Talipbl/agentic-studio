@@ -25,6 +25,13 @@ import {
   listModels,
   listProviders,
 } from "./providers.ts";
+import {
+  AVAILABLE_TOOLS,
+  createAgent,
+  deleteAgent,
+  listAgents,
+  updateAgent,
+} from "./agents.ts";
 
 const host = process.env.MAR_HOST ?? "127.0.0.1";
 const port = Number(process.env.MAR_PORT ?? "47821");
@@ -104,6 +111,35 @@ app.get("/providers/:id/models", async (c) => {
 app.get("/ollama/status", async (c) => {
   const baseUrl = c.req.query("baseUrl") || DEFAULT_BASE_URLS.ollama;
   return c.json(await checkOllama(baseUrl));
+});
+
+// ---- Ajanlar ----
+
+app.get("/agents", (c) => {
+  return c.json({ agents: listAgents(db), availableTools: AVAILABLE_TOOLS });
+});
+
+app.post("/agents", async (c) => {
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!body) {
+    throw new HttpError(400, "Geçersiz istek gövdesi.");
+  }
+  const agent = createAgent(db, body);
+  return c.json({ agent }, 201);
+});
+
+app.put("/agents/:id", async (c) => {
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!body) {
+    throw new HttpError(400, "Geçersiz istek gövdesi.");
+  }
+  const agent = updateAgent(db, c.req.param("id"), body);
+  return agent ? c.json({ agent }) : notFound(c, "Ajan bulunamadı.");
+});
+
+app.delete("/agents/:id", (c) => {
+  const removed = deleteAgent(db, c.req.param("id"));
+  return removed ? c.json({ ok: true }) : notFound(c, "Ajan bulunamadı.");
 });
 
 // ---- Sohbetler ----

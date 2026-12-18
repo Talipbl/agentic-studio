@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   createChat,
+  fetchAgents,
   fetchChats,
   fetchHealth,
   fetchMessages,
@@ -8,6 +9,7 @@ import {
   fetchOllamaStatus,
   fetchProviders,
   sendMessage,
+  type Agent,
   type ChatSummary,
   type HealthResponse,
   type Message,
@@ -15,11 +17,14 @@ import {
   type OllamaStatus,
   type Provider,
   type ProviderKind,
+  type ToolInfo,
 } from "./api";
+import { AgentsPanel } from "./components/AgentsPanel";
 import { ProvidersPanel } from "./components/ProvidersPanel";
 import "./App.css";
 
 type ChoiceOption = ModelChoice & { key: string; label: string };
+type PanelView = "chat" | "providers" | "agents";
 
 const choiceKey = (choice: ModelChoice) => `${choice.providerId}|${choice.model}`;
 
@@ -40,7 +45,9 @@ function App() {
   const [draft, setDraft] = useState("");
   const [streamingText, setStreamingText] = useState<string | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
-  const [showProviders, setShowProviders] = useState(false);
+  const [panelView, setPanelView] = useState<PanelView>("chat");
+  const [agents, setAgents] = useState<Agent[]>([]);
+  const [availableTools, setAvailableTools] = useState<ToolInfo[]>([]);
   const abortRef = useRef<AbortController | null>(null);
   const threadEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -96,6 +103,12 @@ function App() {
     return list;
   }, []);
 
+  const refreshAgents = useCallback(async () => {
+    const data = await fetchAgents();
+    setAgents(data.agents);
+    setAvailableTools(data.availableTools);
+  }, []);
+
   const loadMessages = useCallback(async (chatId: string) => {
     const { messages: list } = await fetchMessages(chatId);
     setMessages(list);
@@ -107,9 +120,10 @@ function App() {
     void refreshProviders().catch(() => undefined);
     void refreshOllama();
     void refreshChats().catch(() => undefined);
+    void refreshAgents().catch(() => undefined);
     const timer = window.setInterval(() => void refreshHealth(), 5000);
     return () => window.clearInterval(timer);
-  }, [refreshHealth, refreshProviders, refreshOllama, refreshChats]);
+  }, [refreshHealth, refreshProviders, refreshOllama, refreshChats, refreshAgents]);
 
   // Sohbet seçildiğinde mesajları ve o sohbetin son modelini yükle.
   useEffect(() => {
@@ -206,11 +220,31 @@ function App() {
       <aside className="sidebar">
         <div className="sidebar-head">
           <strong>Çok Ajanlı Çalışma Alanı</strong>
-          <button type="button" className="ghost" onClick={() => setShowProviders((v) => !v)}>
-            {showProviders ? "Sohbete dön" : "Sağlayıcılar"}
+        </div>
+        <div className="sidebar-nav">
+          <button
+            type="button"
+            className={panelView === "agents" ? "nav-btn active" : "nav-btn ghost"}
+            onClick={() => setPanelView((v) => (v === "agents" ? "chat" : "agents"))}
+          >
+            Ajanlar
+          </button>
+          <button
+            type="button"
+            className={panelView === "providers" ? "nav-btn active" : "nav-btn ghost"}
+            onClick={() => setPanelView((v) => (v === "providers" ? "chat" : "providers"))}
+          >
+            Sağlayıcılar
           </button>
         </div>
-        <button type="button" className="new-chat" onClick={() => void newChat()}>
+        <button
+          type="button"
+          className="new-chat"
+          onClick={() => {
+            setPanelView("chat");
+            void newChat();
+          }}
+        >
           + Yeni sohbet
         </button>
         <ul className="chat-list">
@@ -218,9 +252,9 @@ function App() {
             <li key={chat.id}>
               <button
                 type="button"
-                className={chat.id === activeChatId ? "chat-item active" : "chat-item"}
+                className={chat.id === activeChatId && panelView === "chat" ? "chat-item active" : "chat-item"}
                 onClick={() => {
-                  setShowProviders(false);
+                  setPanelView("chat");
                   setActiveChatId(chat.id);
                 }}
               >
@@ -237,7 +271,7 @@ function App() {
       </aside>
 
       <main className="main">
-        {showProviders ? (
+        {panelView === "providers" ? (
           <ProvidersPanel
             providers={providers}
             defaults={defaults}
@@ -246,6 +280,13 @@ function App() {
               await refreshProviders();
               await refreshOllama();
             }}
+          />
+        ) : panelView === "agents" ? (
+          <AgentsPanel
+            agents={agents}
+            availableTools={availableTools}
+            modelOptions={options}
+            onChanged={refreshAgents}
           />
         ) : (
           <>
@@ -273,7 +314,7 @@ function App() {
                 <p>
                   Yerel bir model için Ollama, bulut için OpenAI uyumlu bir API ekleyin.
                 </p>
-                <button type="button" onClick={() => setShowProviders(true)}>
+                <button type="button" onClick={() => setPanelView("providers")}>
                   Sağlayıcı ekle
                 </button>
               </div>
