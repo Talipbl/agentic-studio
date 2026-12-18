@@ -28,12 +28,20 @@ import {
 import { AgentsPanel } from "./components/AgentsPanel";
 import { CliToolsPanel } from "./components/CliToolsPanel";
 import { ComparePanel } from "./components/ComparePanel";
+import { OrchestratorPanel } from "./components/OrchestratorPanel";
 import { ProvidersPanel } from "./components/ProvidersPanel";
 import { WorkflowsPanel } from "./components/WorkflowsPanel";
 import "./App.css";
 
 type ChoiceOption = ModelChoice & { key: string; label: string };
-type PanelView = "chat" | "providers" | "agents" | "cli-tools" | "compare" | "workflows";
+type PanelView =
+  | "orchestrator"
+  | "chat"
+  | "providers"
+  | "agents"
+  | "cli-tools"
+  | "compare"
+  | "workflows";
 type ToolActivity = {
   id: string;
   name: ToolName;
@@ -61,7 +69,7 @@ function App() {
   const [draft, setDraft] = useState("");
   const [streamingText, setStreamingText] = useState<string | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
-  const [panelView, setPanelView] = useState<PanelView>("chat");
+  const [panelView, setPanelView] = useState<PanelView>("orchestrator");
   const [agents, setAgents] = useState<Agent[]>([]);
   const [availableTools, setAvailableTools] = useState<ToolInfo[]>([]);
   const [cliTools, setCliTools] = useState<CliToolStatus[]>([]);
@@ -338,6 +346,13 @@ function App() {
         <div className="sidebar-nav">
           <button
             type="button"
+            className={panelView === "orchestrator" ? "nav-btn active nav-span" : "nav-btn ghost nav-span"}
+            onClick={() => setPanelView("orchestrator")}
+          >
+            Yönetici (Otonom)
+          </button>
+          <button
+            type="button"
             className={panelView === "agents" ? "nav-btn active" : "nav-btn ghost"}
             onClick={() => setPanelView((v) => (v === "agents" ? "chat" : "agents"))}
           >
@@ -406,7 +421,15 @@ function App() {
       </aside>
 
       <main className="main">
-        {panelView === "providers" ? (
+        {panelView === "orchestrator" ? (
+          <OrchestratorPanel
+            agents={agents}
+            cliTools={cliTools}
+            modelOptions={options}
+            workspaceDir={workspaceDir}
+            onWorkspaceChange={setWorkspaceDir}
+          />
+        ) : panelView === "providers" ? (
           <ProvidersPanel
             providers={providers}
             defaults={defaults}

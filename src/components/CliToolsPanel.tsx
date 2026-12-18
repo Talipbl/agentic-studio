@@ -57,6 +57,12 @@ export function CliToolsPanel({ tools, onRefresh, onUseInChat }: Props) {
                   {tool.binaryPath && <> · {tool.binaryPath}</>}
                 </div>
                 {tool.detail && <div className="small muted">{tool.detail}</div>}
+                {tool.models && tool.models.length > 0 && (
+                  <div className="small muted">
+                    Modeller: {tool.models.slice(0, 6).join(", ")}
+                    {tool.models.length > 6 ? ` (+${tool.models.length - 6})` : ""}
+                  </div>
+                )}
                 {tool.state !== "ready" && (
                   <div className="small hint-line">{tool.loginHint}</div>
                 )}

@@ -90,6 +90,7 @@ export type CliToolStatus = {
   detail: string;
   loginHint: string;
   binaryPath: string | null;
+  models?: string[];
 };
 
 export type ApprovalRequest = {
@@ -479,6 +480,196 @@ export async function runWorkflow(
       for (const line of block.split("\n")) {
         if (line.startsWith("data:")) {
           onEvent(JSON.parse(line.slice(5).trim()) as WorkflowRunEvent);
+        }
+      }
+      boundary = buffer.indexOf("\n\n");
+    }
+  }
+}
+
+export type TaskDomain =
+  | "coding"
+  | "debugging"
+  | "architecture"
+  | "research"
+  | "writing"
+  | "general";
+
+export type CapabilityProfile = {
+  id: string;
+  targetType: StepTargetType;
+  targetId: string;
+  model: string;
+  label: string;
+  domain: TaskDomain;
+  score: number;
+  successCount: number;
+  failureCount: number;
+  avgLatencyMs: number;
+  userThumbsUp: number;
+  userThumbsDown: number;
+  overrideCount: number;
+  managerNotes: string;
+  updatedAt: string;
+};
+
+export type TaskEvaluation = {
+  id: string;
+  sessionId: string | null;
+  domain: TaskDomain;
+  taskSummary: string;
+  targetType: StepTargetType;
+  targetId: string;
+  model: string;
+  targetLabel: string;
+  success: boolean;
+  latencyMs: number;
+  userRating: number | null;
+  wasOverridden: boolean;
+  managerNote: string;
+  createdAt: string;
+};
+
+export type OrchestratorPreset = {
+  id: string;
+  name: string;
+  description: string;
+  preferredChannel: "auto" | StepTargetType;
+  preferredCliToolId: string | null;
+  preferredAgentId: string | null;
+  preferredProviderId: string | null;
+  preferredModel: string | null;
+  allowedChannels: StepTargetType[];
+  createdAt: string;
+};
+
+export type PlannedStep = {
+  id: string;
+  name: string;
+  instruction: string;
+  targetType: StepTargetType;
+  targetId: string;
+  providerId: string | null;
+  model: string | null;
+  cliMode?: "agent" | "plan" | "ask";
+  targetLabel: string;
+  reason: string;
+  score: number;
+  recommendedKey: string;
+};
+
+export type OrchestratorPlan = {
+  planId: string;
+  task: string;
+  domain: TaskDomain;
+  domainLabel: string;
+  decidedBy: "manager_auto" | "preset" | "user_override";
+  presetName: string | null;
+  reasoning: string;
+  steps: PlannedStep[];
+  relevantProfiles: CapabilityProfile[];
+};
+
+export type OrchestrationEvent =
+  | { type: "plan_ready"; plan: OrchestratorPlan }
+  | { type: "step_start"; stepIndex: number; step: PlannedStep }
+  | { type: "step_delta"; stepIndex: number; text: string }
+  | { type: "step_done"; stepIndex: number; output: string; latencyMs: number }
+  | { type: "step_error"; stepIndex: number; message: string; latencyMs: number }
+  | {
+      type: "evaluation_recorded";
+      stepIndex: number;
+      evaluation: TaskEvaluation;
+      profile: CapabilityProfile;
+    }
+  | { type: "orchestration_done"; status: "completed" | "failed"; finalOutput: string };
+
+export function fetchCapabilities(): Promise<{
+  profiles: CapabilityProfile[];
+  domains: TaskDomain[];
+  domainLabels: Record<TaskDomain, string>;
+}> {
+  return request("/capabilities");
+}
+
+export function updateCapability(input: {
+  targetType: StepTargetType;
+  targetId: string;
+  model?: string;
+  label: string;
+  domain: TaskDomain;
+  score?: number;
+  managerNotes?: string;
+}): Promise<{ profile: CapabilityProfile }> {
+  return request("/capabilities", { method: "PUT", body: JSON.stringify(input) });
+}
+
+export function fetchEvaluations(): Promise<{ evaluations: TaskEvaluation[] }> {
+  return request("/evaluations");
+}
+
+export function rateEvaluation(
+  id: string,
+  rating: 1 | -1,
+): Promise<{ evaluation: TaskEvaluation; profile: CapabilityProfile | null }> {
+  return request(`/evaluations/${id}/rate`, {
+    method: "POST",
+    body: JSON.stringify({ rating }),
+  });
+}
+
+export function fetchPresets(): Promise<{ presets: OrchestratorPreset[] }> {
+  return request("/presets");
+}
+
+export function planTask(input: {
+  task: string;
+  workspaceDir?: string;
+  presetId?: string | null;
+}): Promise<{ plan: OrchestratorPlan }> {
+  return request("/orchestrator/plan", { method: "POST", body: JSON.stringify(input) });
+}
+
+export async function executePlan(
+  payload: {
+    task?: string;
+    workspaceDir?: string;
+    presetId?: string | null;
+    plan?: OrchestratorPlan;
+  },
+  onEvent: (event: OrchestrationEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await fetch(`${BACKEND_URL}/orchestrator/execute`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!response.ok || !response.body) {
+    const data = (await response.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(data?.error ?? `Yönetici görevi başlatılamadı (${response.status}).`);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) {
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+
+    let boundary = buffer.indexOf("\n\n");
+    while (boundary !== -1) {
+      const block = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      for (const line of block.split("\n")) {
+        if (line.startsWith("data:")) {
+          onEvent(JSON.parse(line.slice(5).trim()) as OrchestrationEvent);
         }
       }
       boundary = buffer.indexOf("\n\n");
