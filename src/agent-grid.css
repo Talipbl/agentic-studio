@@ -106,6 +106,7 @@
   color: #8b9bb4;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   margin-right: 4px;
+  white-space: nowrap;
 }
 
 .studio-btn {
