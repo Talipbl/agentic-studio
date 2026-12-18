@@ -1,5 +1,6 @@
 import type { CliToolAdapter, CliToolStatus } from "./types.ts";
 import { codexAdapter } from "./codex.ts";
+import { claudeAdapter } from "./claude.ts";
 
 const adapters = new Map<string, CliToolAdapter>();
 
@@ -8,6 +9,7 @@ export function registerAdapter(adapter: CliToolAdapter): void {
 }
 
 registerAdapter(codexAdapter);
+registerAdapter(claudeAdapter);
 
 export function listAdapters(): CliToolAdapter[] {
   return Array.from(adapters.values());
