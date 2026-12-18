@@ -568,3 +568,103 @@ button.primary {
   max-height: 440px;
   overflow-y: auto;
 }
+
+.nav-span {
+  grid-column: span 2;
+}
+
+.workflow-select-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.workflow-select-row label {
+  flex: 1;
+}
+
+.flow-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #0d1420;
+  border: 1px solid #1d2a3c;
+}
+
+.flow-chip-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.flow-chip {
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: #142033;
+  border: 1px solid #263954;
+  font-size: 0.85rem;
+}
+
+.flow-editor {
+  display: grid;
+  gap: 6px;
+}
+
+.flow-node-wrap {
+  display: grid;
+  gap: 6px;
+}
+
+.flow-arrow {
+  text-align: center;
+  color: #6b84a8;
+  font-weight: 700;
+}
+
+.flow-node {
+  border: 1px solid #243650;
+  border-radius: 12px;
+  background: #101826;
+  padding: 14px;
+  display: grid;
+  gap: 10px;
+}
+
+.flow-node-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.small-btn {
+  padding: 4px 8px;
+  font-size: 0.8rem;
+}
+
+.run-steps-section,
+.run-history {
+  display: grid;
+  gap: 10px;
+}
+
+.run-steps-list {
+  display: grid;
+  gap: 10px;
+}
+
+.step-output {
+  margin: 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: #0a1019;
+  font-family: Consolas, monospace;
+  font-size: 0.84rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 260px;
+  overflow-y: auto;
+}

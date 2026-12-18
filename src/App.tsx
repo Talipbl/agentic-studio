@@ -29,10 +29,11 @@ import { AgentsPanel } from "./components/AgentsPanel";
 import { CliToolsPanel } from "./components/CliToolsPanel";
 import { ComparePanel } from "./components/ComparePanel";
 import { ProvidersPanel } from "./components/ProvidersPanel";
+import { WorkflowsPanel } from "./components/WorkflowsPanel";
 import "./App.css";
 
 type ChoiceOption = ModelChoice & { key: string; label: string };
-type PanelView = "chat" | "providers" | "agents" | "cli-tools" | "compare";
+type PanelView = "chat" | "providers" | "agents" | "cli-tools" | "compare" | "workflows";
 type ToolActivity = {
   id: string;
   name: ToolName;
@@ -363,6 +364,13 @@ function App() {
           >
             Karşılaştır
           </button>
+          <button
+            type="button"
+            className={panelView === "workflows" ? "nav-btn active nav-span" : "nav-btn ghost nav-span"}
+            onClick={() => setPanelView((v) => (v === "workflows" ? "chat" : "workflows"))}
+          >
+            İş akışları
+          </button>
         </div>
         <button
           type="button"
@@ -427,6 +435,15 @@ function App() {
         ) : panelView === "compare" ? (
           <ComparePanel
             tools={cliTools}
+            workspaceDir={workspaceDir}
+            onWorkspaceChange={setWorkspaceDir}
+          />
+        ) : panelView === "workflows" ? (
+          <WorkflowsPanel
+            agents={agents}
+            cliTools={cliTools}
+            modelOptions={options}
+            defaultModelKey={selectedKey}
             workspaceDir={workspaceDir}
             onWorkspaceChange={setWorkspaceDir}
           />
