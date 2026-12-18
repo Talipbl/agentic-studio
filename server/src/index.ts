@@ -46,6 +46,7 @@ import {
   seedDefaultWorkflows,
   updateWorkflow,
 } from "./workflows.ts";
+import { runSequentialWorkflow } from "./workflow-runner.ts";
 
 const host = process.env.MAR_HOST ?? "127.0.0.1";
 const port = Number(process.env.MAR_PORT ?? "47821");
@@ -324,6 +325,62 @@ app.put("/workflows/:id", async (c) => {
 app.delete("/workflows/:id", (c) => {
   const removed = deleteWorkflow(db, c.req.param("id"));
   return removed ? c.json({ ok: true }) : notFound(c, "İş akışı bulunamadı.");
+});
+
+app.post("/workflows/:id/run", async (c) => {
+  const workflow = getWorkflow(db, c.req.param("id"));
+  if (!workflow) {
+    return notFound(c, "İş akışı bulunamadı.");
+  }
+
+  const body = await c.req
+    .json<{
+      input?: unknown;
+      workspaceDir?: unknown;
+      fallbackProviderId?: unknown;
+      fallbackModel?: unknown;
+    }>()
+    .catch(() => null);
+  const input = typeof body?.input === "string" ? body.input.trim() : "";
+  if (!input) {
+    throw new HttpError(400, "Görev metni boş olamaz.");
+  }
+  const workspaceDir =
+    typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
+      ? body.workspaceDir.trim()
+      : process.cwd();
+
+  const fallbackProviderId =
+    typeof body?.fallbackProviderId === "string" && body.fallbackProviderId.trim()
+      ? body.fallbackProviderId.trim()
+      : null;
+  const fallbackModelName =
+    typeof body?.fallbackModel === "string" && body.fallbackModel.trim()
+      ? body.fallbackModel.trim()
+      : null;
+  const fallbackModel =
+    fallbackProviderId && fallbackModelName
+      ? { providerId: fallbackProviderId, model: fallbackModelName }
+      : null;
+
+  return streamSSE(c, async (stream) => {
+    const send = (payload: Record<string, unknown>) =>
+      stream.writeSSE({ data: JSON.stringify(payload) });
+
+    await runSequentialWorkflow(
+      db,
+      workflow,
+      {
+        input,
+        workspaceDir,
+        signal: c.req.raw.signal,
+        fallbackModel,
+      },
+      async (event) => {
+        await send(event as unknown as Record<string, unknown>);
+      },
+    );
+  });
 });
 
 app.get("/chats", (c) => {
