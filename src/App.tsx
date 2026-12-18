@@ -3,6 +3,7 @@ import {
   createChat,
   fetchAgents,
   fetchChats,
+  fetchCliTools,
   fetchHealth,
   fetchMessages,
   fetchModels,
@@ -14,6 +15,7 @@ import {
   type Agent,
   type ApprovalRequest,
   type ChatSummary,
+  type CliToolStatus,
   type HealthResponse,
   type Message,
   type ModelChoice,
@@ -24,11 +26,12 @@ import {
   type ToolName,
 } from "./api";
 import { AgentsPanel } from "./components/AgentsPanel";
+import { CliToolsPanel } from "./components/CliToolsPanel";
 import { ProvidersPanel } from "./components/ProvidersPanel";
 import "./App.css";
 
 type ChoiceOption = ModelChoice & { key: string; label: string };
-type PanelView = "chat" | "providers" | "agents";
+type PanelView = "chat" | "providers" | "agents" | "cli-tools";
 type ToolActivity = {
   id: string;
   name: ToolName;
@@ -59,6 +62,8 @@ function App() {
   const [panelView, setPanelView] = useState<PanelView>("chat");
   const [agents, setAgents] = useState<Agent[]>([]);
   const [availableTools, setAvailableTools] = useState<ToolInfo[]>([]);
+  const [cliTools, setCliTools] = useState<CliToolStatus[]>([]);
+  const [selectedCliToolId, setSelectedCliToolId] = useState("");
   const [selectedAgentId, setSelectedAgentId] = useState("");
   const [workspaceDir, setWorkspaceDir] = useState("");
   const [toolActivities, setToolActivities] = useState<ToolActivity[]>([]);
@@ -75,6 +80,16 @@ function App() {
   const selectedAgent = useMemo(
     () => agents.find((agent) => agent.id === selectedAgentId) ?? null,
     [agents, selectedAgentId],
+  );
+
+  const selectedCliTool = useMemo(
+    () => cliTools.find((tool) => tool.id === selectedCliToolId) ?? null,
+    [cliTools, selectedCliToolId],
+  );
+
+  const readyCliTools = useMemo(
+    () => cliTools.filter((tool) => tool.state === "ready"),
+    [cliTools],
   );
 
   const refreshHealth = useCallback(async () => {
@@ -130,6 +145,11 @@ function App() {
     setAvailableTools(data.availableTools);
   }, []);
 
+  const refreshCliTools = useCallback(async () => {
+    const data = await fetchCliTools();
+    setCliTools(data.tools);
+  }, []);
+
   const loadMessages = useCallback(async (chatId: string) => {
     const { messages: list } = await fetchMessages(chatId);
     setMessages(list);
@@ -142,12 +162,13 @@ function App() {
     void refreshOllama();
     void refreshChats().catch(() => undefined);
     void refreshAgents().catch(() => undefined);
+    void refreshCliTools().catch(() => undefined);
     void fetchTools()
       .then((data) => setWorkspaceDir((current) => current || data.defaultWorkspaceDir))
       .catch(() => undefined);
     const timer = window.setInterval(() => void refreshHealth(), 5000);
     return () => window.clearInterval(timer);
-  }, [refreshHealth, refreshProviders, refreshOllama, refreshChats, refreshAgents]);
+  }, [refreshHealth, refreshProviders, refreshOllama, refreshChats, refreshAgents, refreshCliTools]);
 
   // Sohbet seçildiğinde mesajları, son ajanı ve son modeli yükle.
   useEffect(() => {
@@ -193,8 +214,9 @@ function App() {
     if (!content || streamingText !== null) {
       return;
     }
-    if (!selectedOption) {
-      setSendError("Önce bir model seçin. Model yoksa bir sağlayıcı ekleyin.");
+    const usingCli = Boolean(selectedCliTool && selectedCliTool.state === "ready");
+    if (!usingCli && !selectedOption) {
+      setSendError("Önce bir model ya da hazır bir oturumlu araç seçin.");
       return;
     }
 
@@ -227,13 +249,19 @@ function App() {
     try {
       await sendMessage(
         chatId,
-        {
-          content,
-          providerId: selectedOption.providerId,
-          model: selectedOption.model,
-          agentId: selectedAgentId || null,
-          workspaceDir: workspaceDir.trim() || undefined,
-        },
+        usingCli
+          ? {
+              content,
+              cliToolId: selectedCliTool!.id,
+              workspaceDir: workspaceDir.trim() || undefined,
+            }
+          : {
+              content,
+              providerId: selectedOption!.providerId,
+              model: selectedOption!.model,
+              agentId: selectedAgentId || null,
+              workspaceDir: workspaceDir.trim() || undefined,
+            },
         (event) => {
           if (event.type === "delta") {
             setStreamingText((current) => (current ?? "") + event.text);
@@ -296,6 +324,8 @@ function App() {
   }
 
   const noProviders = providers.length === 0;
+  const canChat = !noProviders || readyCliTools.length > 0;
+  const usingCliMode = Boolean(selectedCliTool && selectedCliTool.state === "ready");
 
   return (
     <div className="app">
@@ -317,6 +347,13 @@ function App() {
             onClick={() => setPanelView((v) => (v === "providers" ? "chat" : "providers"))}
           >
             Sağlayıcılar
+          </button>
+          <button
+            type="button"
+            className={panelView === "cli-tools" ? "nav-btn active" : "nav-btn ghost"}
+            onClick={() => setPanelView((v) => (v === "cli-tools" ? "chat" : "cli-tools"))}
+          >
+            Oturumlu araçlar
           </button>
         </div>
         <button
@@ -370,41 +407,69 @@ function App() {
             modelOptions={options}
             onChanged={refreshAgents}
           />
+        ) : panelView === "cli-tools" ? (
+          <CliToolsPanel
+            tools={cliTools}
+            onRefresh={refreshCliTools}
+            onUseInChat={(toolId) => {
+              setSelectedCliToolId(toolId);
+              setPanelView("chat");
+            }}
+          />
         ) : (
           <>
             <header className="toolbar">
               <label className="picker">
-                Ajan
+                Kanal
                 <select
-                  value={selectedAgentId}
-                  onChange={(e) => handleAgentChange(e.target.value)}
+                  value={selectedCliToolId}
+                  onChange={(e) => setSelectedCliToolId(e.target.value)}
                 >
-                  <option value="">Ajan yok (yalnızca model)</option>
-                  {agents.map((agent) => (
-                    <option key={agent.id} value={agent.id}>
-                      {agent.name} · {agent.role}
+                  <option value="">Model geçidi (API / Ollama)</option>
+                  {cliTools.map((tool) => (
+                    <option key={tool.id} value={tool.id} disabled={tool.state !== "ready"}>
+                      {tool.name} ({tool.state === "ready" ? "Hazır" : tool.state === "auth_required" ? "Giriş gerekli" : "Yok"})
                     </option>
                   ))}
                 </select>
               </label>
 
-              <label className="picker">
-                Model
-                <select
-                  value={selectedKey}
-                  onChange={(e) => setSelectedKey(e.target.value)}
-                  disabled={options.length === 0}
-                >
-                  {options.length === 0 && <option value="">Model yok</option>}
-                  {options.map((option) => (
-                    <option key={option.key} value={option.key}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              {!usingCliMode && (
+                <>
+                  <label className="picker">
+                    Ajan
+                    <select
+                      value={selectedAgentId}
+                      onChange={(e) => handleAgentChange(e.target.value)}
+                    >
+                      <option value="">Ajan yok (yalnızca model)</option>
+                      {agents.map((agent) => (
+                        <option key={agent.id} value={agent.id}>
+                          {agent.name} · {agent.role}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
 
-              {selectedAgent && selectedAgent.tools.length > 0 && (
+                  <label className="picker">
+                    Model
+                    <select
+                      value={selectedKey}
+                      onChange={(e) => setSelectedKey(e.target.value)}
+                      disabled={options.length === 0}
+                    >
+                      {options.length === 0 && <option value="">Model yok</option>}
+                      {options.map((option) => (
+                        <option key={option.key} value={option.key}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </>
+              )}
+
+              {(usingCliMode || (selectedAgent && selectedAgent.tools.length > 0)) && (
                 <label className="picker workspace-picker">
                   Klasör
                   <input
@@ -416,22 +481,32 @@ function App() {
               )}
             </header>
 
-            {noProviders && (
+            {!canChat && (
               <div className="empty-state">
-                <h2>Henüz model sağlayıcısı yok</h2>
+                <h2>Henüz model sağlayıcısı veya hazır araç yok</h2>
                 <p>
-                  Yerel bir model için Ollama, bulut için OpenAI uyumlu bir API ekleyin.
+                  Yerel model için Ollama, bulut için OpenAI uyumlu API ekleyin ya da makinedeki
+                  oturumlu araçları kontrol edin.
                 </p>
-                <button type="button" onClick={() => setPanelView("providers")}>
-                  Sağlayıcı ekle
-                </button>
+                <div className="row-actions">
+                  <button type="button" onClick={() => setPanelView("providers")}>
+                    Sağlayıcı ekle
+                  </button>
+                  <button type="button" className="ghost" onClick={() => setPanelView("cli-tools")}>
+                    Oturumlu araçlar
+                  </button>
+                </div>
               </div>
             )}
 
-            {!noProviders && messages.length === 0 && streamingText === null && (
+            {canChat && messages.length === 0 && streamingText === null && (
               <div className="empty-state">
                 <h2>Yeni bir konuşma başlatın</h2>
-                <p>Model seçin ve mesajınızı yazın.</p>
+                <p>
+                  {usingCliMode
+                    ? `${selectedCliTool?.name} oturumu seçili. Görevinizi yazın.`
+                    : "Model veya oturumlu araç seçip mesajınızı yazın."}
+                </p>
               </div>
             )}
 
@@ -471,9 +546,11 @@ function App() {
               {streamingText !== null && (
                 <article className="bubble assistant streaming">
                   <div className="role">
-                    {selectedAgent
-                      ? `${selectedAgent.name} · ${selectedOption?.model ?? ""}`
-                      : (selectedOption?.model ?? "Asistan")}
+                    {usingCliMode
+                      ? `${selectedCliTool?.name} (oturumlu)`
+                      : selectedAgent
+                        ? `${selectedAgent.name} · ${selectedOption?.model ?? ""}`
+                        : (selectedOption?.model ?? "Asistan")}
                   </div>
                   <p>{streamingText || "…"}</p>
                 </article>
@@ -501,14 +578,14 @@ function App() {
                 }}
                 placeholder="Mesajınızı yazın… (Enter gönderir, Shift+Enter yeni satır)"
                 rows={3}
-                disabled={noProviders}
+                disabled={!canChat}
               />
               {streamingText !== null ? (
                 <button type="button" className="ghost" onClick={stop}>
                   Durdur
                 </button>
               ) : (
-                <button type="submit" disabled={!draft.trim() || noProviders}>
+                <button type="submit" disabled={!draft.trim() || !canChat}>
                   Gönder
                 </button>
               )}

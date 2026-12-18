@@ -76,6 +76,22 @@ export type AgentsResponse = {
   availableTools: ToolInfo[];
 };
 
+export type CliToolStatusState = "missing" | "auth_required" | "ready";
+
+export type CliToolStatus = {
+  id: string;
+  name: string;
+  description: string;
+  binary: string;
+  optional: boolean;
+  state: CliToolStatusState;
+  installed: boolean;
+  authenticated: boolean;
+  detail: string;
+  loginHint: string;
+  binaryPath: string | null;
+};
+
 export type ApprovalRequest = {
   approvalId: string;
   toolName: ToolName;
@@ -178,6 +194,10 @@ export function fetchTools(): Promise<{ tools: ToolInfo[]; defaultWorkspaceDir: 
   return request("/tools");
 }
 
+export function fetchCliTools(): Promise<{ tools: CliToolStatus[] }> {
+  return request("/cli-tools");
+}
+
 export function fetchChats(): Promise<{ chats: ChatSummary[] }> {
   return request("/chats");
 }
@@ -195,9 +215,10 @@ export async function sendMessage(
   chatId: string,
   payload: {
     content: string;
-    providerId: string;
-    model: string;
+    providerId?: string;
+    model?: string;
     agentId?: string | null;
+    cliToolId?: string | null;
     workspaceDir?: string;
   },
   onEvent: (event: StreamEvent) => void,
