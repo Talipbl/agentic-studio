@@ -31,6 +31,7 @@ import {
   deleteAgent,
   getAgent,
   listAgents,
+  seedDefaultAgents,
   updateAgent,
   type ToolName,
 } from "./agents.ts";
@@ -40,6 +41,7 @@ const host = process.env.MAR_HOST ?? "127.0.0.1";
 const port = Number(process.env.MAR_PORT ?? "47821");
 const dbPath = resolveDatabasePath();
 const db = openDatabase(dbPath);
+seedDefaultAgents(db);
 
 const app = new Hono();
 

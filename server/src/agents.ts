@@ -202,3 +202,63 @@ export function deleteAgent(db: AppDatabase, id: string): boolean {
   const result = db.prepare("DELETE FROM agents WHERE id = ?").run(id);
   return Number(result.changes) > 0;
 }
+
+const DEFAULT_AGENTS: Array<{
+  id: string;
+  name: string;
+  role: string;
+  systemPrompt: string;
+  tools: ToolName[];
+}> = [
+  {
+    id: "builtin-kodcu",
+    name: "Kodcu",
+    role: "Yazılım geliştirici",
+    systemPrompt:
+      "Sen yerel proje klasörü üzerinde çalışan bir yazılım geliştirme ajanısın. Değişiklik önermeden önce ilgili dosyaları oku, arama yap ve kısa, net, doğru yanıtlar ver.",
+    tools: ["read_file", "write_file", "search_dir", "run_terminal"],
+  },
+  {
+    id: "builtin-arastirmaci",
+    name: "Araştırmacı",
+    role: "Araştırma ve analiz",
+    systemPrompt:
+      "Sen bir araştırma ve analiz ajanısın. Klasördeki belgeleri ve kaynak kodları tarayarak bulgularını dosya yollarına atıf yaparak düzenli biçimde özetle.",
+    tools: ["read_file", "search_dir"],
+  },
+  {
+    id: "builtin-asistan",
+    name: "Asistan",
+    role: "Genel asistan",
+    systemPrompt:
+      "Sen yardımcı, sade ve açık konuşan bir genel asistansın. Soruları doğrudan ve anlaşılır biçimde yanıtla.",
+    tools: [],
+  },
+];
+
+export function seedDefaultAgents(db: AppDatabase): void {
+  const seeded = db
+    .prepare("SELECT value FROM settings WHERE key = 'default_agents_seeded'")
+    .get() as { value: string } | undefined;
+  if (seeded?.value === "1") {
+    return;
+  }
+
+  const insert = db.prepare(
+    `INSERT OR IGNORE INTO agents (id, name, role, system_prompt, provider_id, model, tools_json)
+     VALUES (?, ?, ?, ?, NULL, NULL, ?)`,
+  );
+  for (const agent of DEFAULT_AGENTS) {
+    insert.run(
+      agent.id,
+      agent.name,
+      agent.role,
+      agent.systemPrompt,
+      JSON.stringify(agent.tools),
+    );
+  }
+  db.prepare(
+    `INSERT INTO settings (key, value) VALUES ('default_agents_seeded', '1')
+     ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now')`,
+  ).run();
+}
