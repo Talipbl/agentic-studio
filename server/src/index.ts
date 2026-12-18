@@ -67,6 +67,12 @@ import {
   upsertCapabilityProfile,
   type CapabilityTargetType,
 } from "./capabilities.ts";
+import {
+  buildInventory,
+  executeOrchestration,
+  planOrchestration,
+  type OrchestratorPlan,
+} from "./orchestrator.ts";
 
 const host = process.env.MAR_HOST ?? "127.0.0.1";
 const port = Number(process.env.MAR_PORT ?? "47821");
@@ -494,6 +500,85 @@ app.post("/presets", async (c) => {
 app.delete("/presets/:id", (c) => {
   const removed = deletePreset(db, c.req.param("id"));
   return removed ? c.json({ ok: true }) : notFound(c, "Preset bulunamadı.");
+});
+
+// ---- Otonom Yönetici (Orchestrator) ----
+
+app.get("/orchestrator/inventory", async (c) => {
+  return c.json(await buildInventory(db));
+});
+
+app.post("/orchestrator/plan", async (c) => {
+  const body = await c.req
+    .json<{ task?: unknown; workspaceDir?: unknown; presetId?: unknown }>()
+    .catch(() => null);
+  const task = typeof body?.task === "string" ? body.task.trim() : "";
+  if (!task) {
+    throw new HttpError(400, "Görev metni boş olamaz.");
+  }
+  const workspaceDir =
+    typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
+      ? body.workspaceDir.trim()
+      : process.cwd();
+  const presetId =
+    typeof body?.presetId === "string" && body.presetId.trim() ? body.presetId.trim() : null;
+
+  try {
+    const result = await planOrchestration(db, { task, workspaceDir, presetId });
+    return c.json(result);
+  } catch (error) {
+    throw new HttpError(
+      400,
+      error instanceof Error ? error.message : "Yönetici planı oluşturulamadı.",
+    );
+  }
+});
+
+app.post("/orchestrator/execute", async (c) => {
+  const body = await c.req
+    .json<{
+      task?: unknown;
+      workspaceDir?: unknown;
+      presetId?: unknown;
+      plan?: OrchestratorPlan;
+    }>()
+    .catch(() => null);
+
+  const workspaceDir =
+    typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
+      ? body.workspaceDir.trim()
+      : process.cwd();
+
+  let plan = body?.plan ?? null;
+  if (!plan) {
+    const task = typeof body?.task === "string" ? body.task.trim() : "";
+    if (!task) {
+      throw new HttpError(400, "Görev metni veya yürütülecek plan gereklidir.");
+    }
+    const presetId =
+      typeof body?.presetId === "string" && body.presetId.trim() ? body.presetId.trim() : null;
+    try {
+      plan = (await planOrchestration(db, { task, workspaceDir, presetId })).plan;
+    } catch (error) {
+      throw new HttpError(
+        400,
+        error instanceof Error ? error.message : "Yönetici planı oluşturulamadı.",
+      );
+    }
+  }
+
+  return streamSSE(c, async (stream) => {
+    const send = (payload: Record<string, unknown>) =>
+      stream.writeSSE({ data: JSON.stringify(payload) });
+
+    await executeOrchestration(
+      db,
+      { plan, workspaceDir, signal: c.req.raw.signal },
+      async (event) => {
+        await send(event as unknown as Record<string, unknown>);
+      },
+    );
+  });
 });
 
 app.get("/chats", (c) => {
