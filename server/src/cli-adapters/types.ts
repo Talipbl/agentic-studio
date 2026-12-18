@@ -12,13 +12,18 @@ export type CliToolStatus = {
   detail: string;
   loginHint: string;
   binaryPath: string | null;
+  models?: string[];
 };
+
+export type CliRunMode = "agent" | "plan" | "ask";
 
 export type CliRunInput = {
   prompt: string;
   workspaceDir: string;
   signal: AbortSignal;
   timeoutMs?: number;
+  model?: string | null;
+  mode?: CliRunMode;
 };
 
 export type CliRunEvent =
@@ -35,5 +40,6 @@ export interface CliToolAdapter {
   readonly optional: boolean;
   readonly loginHint: string;
   checkStatus(): Promise<CliToolStatus>;
+  listModels?(): Promise<string[]>;
   run(input: CliRunInput): AsyncGenerator<CliRunEvent>;
 }

@@ -95,6 +95,7 @@ export async function findBinary(binary: string, envOverrideKey?: string): Promi
 
   if (process.platform === "win32") {
     const dirs = [
+      process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "cursor-agent") : "",
       process.env.APPDATA ? join(process.env.APPDATA, "npm") : "",
       process.env.USERPROFILE ? join(process.env.USERPROFILE, ".local", "bin") : "",
     ].filter(Boolean);

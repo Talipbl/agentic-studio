@@ -184,6 +184,15 @@ app.get("/cli-tools", async (c) => {
   return c.json({ tools: await getAllAdapterStatuses() });
 });
 
+app.get("/cli-tools/:id/models", async (c) => {
+  const adapter = getAdapter(c.req.param("id"));
+  if (!adapter) {
+    return notFound(c, "Oturumlu araç bulunamadı.");
+  }
+  const models = adapter.listModels ? await adapter.listModels() : [];
+  return c.json({ models });
+});
+
 app.post("/cli-tools/compare", async (c) => {
   const body = await c.req
     .json<{ prompt?: unknown; toolIds?: unknown; workspaceDir?: unknown }>()
@@ -427,6 +436,7 @@ type SendBody = {
   model?: unknown;
   agentId?: unknown;
   cliToolId?: unknown;
+  cliModel?: unknown;
   workspaceDir?: unknown;
 };
 
@@ -457,8 +467,10 @@ app.post("/chats/:id/messages", async (c) => {
     if (!adapter) {
       throw new HttpError(400, "Seçilen oturumlu araç bulunamadı.");
     }
+    const cliModel =
+      typeof body?.cliModel === "string" && body.cliModel.trim() ? body.cliModel.trim() : null;
 
-    const label = `${adapter.name} (oturumlu)`;
+    const label = cliModel ? `${adapter.name} · ${cliModel}` : `${adapter.name} (oturumlu)`;
     appendMessage(db, chatId, "user", content, null);
     touchChat(db, chatId, null, label, content, null);
 
@@ -471,6 +483,7 @@ app.post("/chats/:id/messages", async (c) => {
         for await (const event of adapter.run({
           prompt: content,
           workspaceDir,
+          model: cliModel,
           signal: c.req.raw.signal,
         })) {
           if (event.type === "delta") {

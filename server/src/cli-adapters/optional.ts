@@ -143,21 +143,8 @@ export const antigravityAdapter = createOptionalAdapter({
   buildRunArgs: (prompt) => ({ args: ["-p", prompt] }),
 });
 
-export const cursorAgentAdapter = createOptionalAdapter({
-  id: "cursor-agent",
-  name: "Cursor CLI / SDK",
-  description: "Cursor Agent CLI — Cursor oturumuyla headless görev yürütür.",
-  binary: "cursor-agent",
-  envOverrideKey: "MAR_CURSOR_AGENT_BIN",
-  loginHint: "Terminalde 'cursor-agent login' komutunu çalıştırın.",
-  statusArgs: ["status"],
-  isUnauthenticated: defaultUnauth,
-  buildRunArgs: (prompt) => ({ args: ["-p", prompt] }),
-});
-
 export const OPTIONAL_ADAPTERS: CliToolAdapter[] = [
   copilotAdapter,
   opencodeAdapter,
   antigravityAdapter,
-  cursorAgentAdapter,
 ];

@@ -1,4 +1,5 @@
 import type { CliToolAdapter, CliToolStatus } from "./types.ts";
+import { cursorAdapter } from "./cursor.ts";
 import { codexAdapter } from "./codex.ts";
 import { claudeAdapter } from "./claude.ts";
 import { OPTIONAL_ADAPTERS } from "./optional.ts";
@@ -9,6 +10,7 @@ export function registerAdapter(adapter: CliToolAdapter): void {
   adapters.set(adapter.id, adapter);
 }
 
+registerAdapter(cursorAdapter);
 registerAdapter(codexAdapter);
 registerAdapter(claudeAdapter);
 for (const adapter of OPTIONAL_ADAPTERS) {
