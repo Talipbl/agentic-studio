@@ -131,20 +131,7 @@ export const opencodeAdapter = createOptionalAdapter({
   buildRunArgs: (prompt) => ({ args: ["run", prompt] }),
 });
 
-export const antigravityAdapter = createOptionalAdapter({
-  id: "antigravity",
-  name: "Antigravity CLI",
-  description: "Antigravity CLI ('agy -p') — makine oturumuyla çalışır.",
-  binary: "agy",
-  envOverrideKey: "MAR_AGY_BIN",
-  loginHint: "Antigravity CLI'yi kurup oturum açın.",
-  statusArgs: ["auth", "status"],
-  isUnauthenticated: defaultUnauth,
-  buildRunArgs: (prompt) => ({ args: ["-p", prompt] }),
-});
-
 export const OPTIONAL_ADAPTERS: CliToolAdapter[] = [
   copilotAdapter,
   opencodeAdapter,
-  antigravityAdapter,
 ];

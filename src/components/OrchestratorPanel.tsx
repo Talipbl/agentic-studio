@@ -286,12 +286,11 @@ export function OrchestratorPanel({
         </div>
       </div>
 
-      {cursorStatus && cursorStatus.state !== "ready" && (
+      {cursorStatus && cursorStatus.state !== "ready" && !readyCliTools.length && (
         <div className="ollama-note warn">
-          <strong>Cursor CLI durumu:</strong>{" "}
-          {cursorStatus.state === "auth_required"
-            ? "Kurulu ancak giriş yapılmamış. Terminalde 'agent login' çalıştırın, ardından Oturumlu Araçlar ekranından durumu yenileyin."
-            : cursorStatus.loginHint}
+          <strong>Oturumlu araç durumu:</strong>{" "}
+          Henüz giriş yapılmış CLI aracı yok. Terminalde <code>agy login</code> veya{" "}
+          <code>agent login</code> çalıştırın.
         </div>
       )}
 

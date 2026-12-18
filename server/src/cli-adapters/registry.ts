@@ -1,4 +1,5 @@
 import type { CliToolAdapter, CliToolStatus } from "./types.ts";
+import { antigravityAdapter } from "./antigravity.ts";
 import { cursorAdapter } from "./cursor.ts";
 import { codexAdapter } from "./codex.ts";
 import { claudeAdapter } from "./claude.ts";
@@ -10,6 +11,7 @@ export function registerAdapter(adapter: CliToolAdapter): void {
   adapters.set(adapter.id, adapter);
 }
 
+registerAdapter(antigravityAdapter);
 registerAdapter(cursorAdapter);
 registerAdapter(codexAdapter);
 registerAdapter(claudeAdapter);

@@ -137,6 +137,15 @@ function priorFitness(
   agent?: AgentView,
 ): { bonus: number; note: string } {
   if (targetType === "cli") {
+    if (targetId === "antigravity") {
+      if (domain === "coding" || domain === "debugging" || domain === "architecture") {
+        return {
+          bonus: 0.8,
+          note: "Antigravity CLI (agy) Gemini ve Claude modelleriyle yerel oturumlu çalışır.",
+        };
+      }
+      return { bonus: 0.74, note: "Antigravity CLI (agy) makine oturumuyla genel görevlerde hazırdır." };
+    }
     if (targetId === "cursor") {
       if (domain === "coding" || domain === "debugging" || domain === "architecture") {
         return { bonus: 0.78, note: "Cursor CLI yerel kod tabanı araçları ve çoklu model erişimi sunar." };
