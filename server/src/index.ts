@@ -38,12 +38,21 @@ import {
 import { executeTool, getToolDefinitions, isRiskyTool } from "./tools.ts";
 import { describeApproval, requestApproval, resolveApproval } from "./approvals.ts";
 import { getAdapter, getAllAdapterStatuses } from "./cli-adapters/registry.ts";
+import {
+  createWorkflow,
+  deleteWorkflow,
+  getWorkflow,
+  listWorkflows,
+  seedDefaultWorkflows,
+  updateWorkflow,
+} from "./workflows.ts";
 
 const host = process.env.MAR_HOST ?? "127.0.0.1";
 const port = Number(process.env.MAR_PORT ?? "47821");
 const dbPath = resolveDatabasePath();
 const db = openDatabase(dbPath);
 seedDefaultAgents(db);
+seedDefaultWorkflows(db);
 
 const app = new Hono();
 
@@ -284,6 +293,38 @@ app.post("/cli-tools/:id/run", async (c) => {
 });
 
 // ---- Sohbetler ----
+
+app.get("/workflows", (c) => {
+  return c.json({ workflows: listWorkflows(db) });
+});
+
+app.get("/workflows/:id", (c) => {
+  const workflow = getWorkflow(db, c.req.param("id"));
+  return workflow ? c.json({ workflow }) : notFound(c, "İş akışı bulunamadı.");
+});
+
+app.post("/workflows", async (c) => {
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!body) {
+    throw new HttpError(400, "Geçersiz istek gövdesi.");
+  }
+  const workflow = createWorkflow(db, body);
+  return c.json({ workflow }, 201);
+});
+
+app.put("/workflows/:id", async (c) => {
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!body) {
+    throw new HttpError(400, "Geçersiz istek gövdesi.");
+  }
+  const workflow = updateWorkflow(db, c.req.param("id"), body);
+  return workflow ? c.json({ workflow }) : notFound(c, "İş akışı bulunamadı.");
+});
+
+app.delete("/workflows/:id", (c) => {
+  const removed = deleteWorkflow(db, c.req.param("id"));
+  return removed ? c.json({ ok: true }) : notFound(c, "İş akışı bulunamadı.");
+});
 
 app.get("/chats", (c) => {
   return c.json({ chats: listChats(db) });

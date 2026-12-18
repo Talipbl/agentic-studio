@@ -1,0 +1,450 @@
+import { randomUUID } from "node:crypto";
+import type { AppDatabase } from "./db.ts";
+import { getAgent, type ToolName } from "./agents.ts";
+import { streamCompletion, type ChatTurn } from "./chat.ts";
+import { getAdapter } from "./cli-adapters/registry.ts";
+import { HttpError, getProviderRecord, listProviders } from "./providers.ts";
+import { executeTool, getToolDefinitions, isRiskyTool } from "./tools.ts";
+
+export type WorkflowMode = "sequential" | "team";
+export type StepTargetType = "agent" | "model" | "cli";
+
+export type WorkflowStep = {
+  id: string;
+  name: string;
+  instruction: string;
+  targetType: StepTargetType;
+  agentId: string | null;
+  providerId: string | null;
+  model: string | null;
+  cliToolId: string | null;
+  systemPrompt: string;
+};
+
+export type WorkflowView = {
+  id: string;
+  name: string;
+  description: string;
+  mode: WorkflowMode;
+  steps: WorkflowStep[];
+  createdAt: string;
+  updatedAt: string;
+};
+
+type WorkflowRow = {
+  id: string;
+  name: string;
+  description: string;
+  mode: WorkflowMode;
+  steps_json: string;
+  created_at: string;
+  updated_at: string;
+};
+
+function isMode(value: unknown): value is WorkflowMode {
+  return value === "sequential" || value === "team";
+}
+
+function isTargetType(value: unknown): value is StepTargetType {
+  return value === "agent" || value === "model" || value === "cli";
+}
+
+function parseSteps(json: string): WorkflowStep[] {
+  try {
+    const parsed = JSON.parse(json) as unknown;
+    return Array.isArray(parsed) ? (parsed as WorkflowStep[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function toWorkflow(row: WorkflowRow): WorkflowView {
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description,
+    mode: isMode(row.mode) ? row.mode : "sequential",
+    steps: parseSteps(row.steps_json),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function listWorkflows(db: AppDatabase): WorkflowView[] {
+  const rows = db
+    .prepare(
+      `SELECT id, name, description, mode, steps_json, created_at, updated_at
+       FROM workflows ORDER BY created_at ASC, rowid ASC`,
+    )
+    .all() as WorkflowRow[];
+  return rows.map(toWorkflow);
+}
+
+export function getWorkflow(db: AppDatabase, id: string): WorkflowView | null {
+  const row = db
+    .prepare(
+      `SELECT id, name, description, mode, steps_json, created_at, updated_at
+       FROM workflows WHERE id = ?`,
+    )
+    .get(id) as WorkflowRow | undefined;
+  return row ? toWorkflow(row) : null;
+}
+
+function normalizeStep(raw: unknown, index: number): WorkflowStep {
+  if (!raw || typeof raw !== "object") {
+    throw new HttpError(400, `Adım #${index + 1} geçersiz.`);
+  }
+  const obj = raw as Record<string, unknown>;
+  const name = typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : `Adım ${index + 1}`;
+  const instruction = typeof obj.instruction === "string" ? obj.instruction.trim() : "";
+  const targetType = obj.targetType;
+  if (!isTargetType(targetType)) {
+    throw new HttpError(400, `Adım "${name}" için geçersiz hedef türü.`);
+  }
+
+  const agentId = typeof obj.agentId === "string" && obj.agentId.trim() ? obj.agentId.trim() : null;
+  const providerId =
+    typeof obj.providerId === "string" && obj.providerId.trim() ? obj.providerId.trim() : null;
+  const model = typeof obj.model === "string" && obj.model.trim() ? obj.model.trim() : null;
+  const cliToolId =
+    typeof obj.cliToolId === "string" && obj.cliToolId.trim() ? obj.cliToolId.trim() : null;
+  const systemPrompt = typeof obj.systemPrompt === "string" ? obj.systemPrompt.trim() : "";
+
+  if (targetType === "agent" && !agentId) {
+    throw new HttpError(400, `Adım "${name}" için bir ajan seçilmelidir.`);
+  }
+  if (targetType === "model" && (!providerId || !model)) {
+    throw new HttpError(400, `Adım "${name}" için sağlayıcı ve model seçilmelidir.`);
+  }
+  if (targetType === "cli" && !cliToolId) {
+    throw new HttpError(400, `Adım "${name}" için bir oturumlu araç seçilmelidir.`);
+  }
+
+  return {
+    id: typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : randomUUID(),
+    name,
+    instruction,
+    targetType,
+    agentId: targetType === "agent" ? agentId : null,
+    providerId: targetType === "cli" ? null : providerId,
+    model: targetType === "cli" ? null : model,
+    cliToolId: targetType === "cli" ? cliToolId : null,
+    systemPrompt,
+  };
+}
+
+export type WorkflowInput = {
+  name?: unknown;
+  description?: unknown;
+  mode?: unknown;
+  steps?: unknown;
+};
+
+function validateWorkflowInput(input: WorkflowInput) {
+  const name = typeof input.name === "string" ? input.name.trim() : "";
+  if (!name) {
+    throw new HttpError(400, "İş akışı adı gereklidir.");
+  }
+  const description = typeof input.description === "string" ? input.description.trim() : "";
+  const mode: WorkflowMode = input.mode === undefined ? "sequential" : isMode(input.mode) ? input.mode : (() => {
+    throw new HttpError(400, "Geçersiz akış kipi (sequential veya team olmalıdır).");
+  })();
+
+  if (!Array.isArray(input.steps) || input.steps.length === 0) {
+    throw new HttpError(400, "En az bir akış adımı gereklidir.");
+  }
+  const steps = input.steps.map((step, index) => normalizeStep(step, index));
+  if (mode === "team" && steps.length < 3) {
+    throw new HttpError(400, "Takım kipinde 1 yönetici ve en az 2 uzman adım gereklidir.");
+  }
+
+  return { name, description, mode, steps };
+}
+
+export function createWorkflow(db: AppDatabase, input: WorkflowInput): WorkflowView {
+  const data = validateWorkflowInput(input);
+  const id = randomUUID();
+  db.prepare(
+    `INSERT INTO workflows (id, name, description, mode, steps_json)
+     VALUES (?, ?, ?, ?, ?)`,
+  ).run(id, data.name, data.description, data.mode, JSON.stringify(data.steps));
+  return getWorkflow(db, id)!;
+}
+
+export function updateWorkflow(db: AppDatabase, id: string, input: WorkflowInput): WorkflowView | null {
+  if (!getWorkflow(db, id)) {
+    return null;
+  }
+  const data = validateWorkflowInput(input);
+  db.prepare(
+    `UPDATE workflows
+     SET name = ?, description = ?, mode = ?, steps_json = ?, updated_at = datetime('now')
+     WHERE id = ?`,
+  ).run(data.name, data.description, data.mode, JSON.stringify(data.steps), id);
+  return getWorkflow(db, id);
+}
+
+export function deleteWorkflow(db: AppDatabase, id: string): boolean {
+  const result = db.prepare("DELETE FROM workflows WHERE id = ?").run(id);
+  return Number(result.changes) > 0;
+}
+
+export function describeStepTarget(db: AppDatabase, step: WorkflowStep): string {
+  if (step.targetType === "cli") {
+    const adapter = step.cliToolId ? getAdapter(step.cliToolId) : null;
+    return `Oturumlu araç: ${adapter?.name ?? step.cliToolId ?? "?"}`;
+  }
+  if (step.targetType === "agent") {
+    const agent = step.agentId ? getAgent(db, step.agentId) : null;
+    const modelLabel = step.model || agent?.model;
+    return `Ajan: ${agent?.name ?? step.agentId ?? "?"}${modelLabel ? ` (${modelLabel})` : ""}`;
+  }
+  return `Model: ${step.model ?? "?"}`;
+}
+
+export type FallbackModel = { providerId: string; model: string } | null;
+
+// Tek bir akış adımını hedef türüne göre (ajan / model / oturumlu araç) çalıştırır.
+export async function executeStepTarget(
+  db: AppDatabase,
+  step: WorkflowStep,
+  prompt: string,
+  workspaceDir: string,
+  signal: AbortSignal,
+  fallbackModel: FallbackModel,
+  onDelta: (text: string) => Promise<void> | void,
+): Promise<string> {
+  if (step.targetType === "cli") {
+    const adapter = step.cliToolId ? getAdapter(step.cliToolId) : null;
+    if (!adapter) {
+      throw new Error(`Oturumlu araç bulunamadı: ${step.cliToolId ?? "?"}`);
+    }
+    let output = "";
+    for await (const event of adapter.run({ prompt, workspaceDir, signal })) {
+      if (event.type === "delta") {
+        output += event.text;
+        await onDelta(event.text);
+      } else if (event.type === "error") {
+        throw new Error(event.message);
+      }
+    }
+    return output.trim() || "(Çıktı yok)";
+  }
+
+  let providerId = step.providerId;
+  let model = step.model;
+  let systemPrompt = step.systemPrompt;
+  let safeTools: ToolName[] = [];
+
+  if (step.targetType === "agent") {
+    const agent = step.agentId ? getAgent(db, step.agentId) : null;
+    if (!agent) {
+      throw new Error(`Ajan bulunamadı: ${step.agentId ?? "?"}`);
+    }
+    providerId = providerId || agent.providerId;
+    model = model || agent.model;
+    systemPrompt = [agent.systemPrompt, systemPrompt].filter(Boolean).join("\n\n");
+    // Akış içinde onaysız yalnızca salt-okunur araçlara izin verilir.
+    safeTools = agent.tools.filter((tool) => !isRiskyTool(tool));
+  }
+
+  if (!providerId || !model) {
+    if (fallbackModel) {
+      providerId = fallbackModel.providerId;
+      model = fallbackModel.model;
+    } else {
+      const firstProvider = listProviders(db)[0];
+      if (!firstProvider) {
+        throw new Error(`Adım "${step.name}" için seçili model veya sağlayıcı yok.`);
+      }
+      throw new Error(`Adım "${step.name}" için varsayılan model seçilmelidir.`);
+    }
+  }
+
+  const provider = getProviderRecord(db, providerId);
+  if (!provider) {
+    throw new Error(`Sağlayıcı bulunamadı: ${providerId}`);
+  }
+
+  const history: ChatTurn[] = [];
+  if (systemPrompt) {
+    history.push({ role: "system", content: systemPrompt });
+  }
+  history.push({ role: "user", content: prompt });
+
+  const toolDefs = getToolDefinitions(safeTools);
+  let output = "";
+
+  for (let round = 0; round < 5; round++) {
+    let roundText = "";
+    const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
+
+    for await (const chunk of streamCompletion(
+      provider,
+      model,
+      history,
+      signal,
+      toolDefs.length > 0 ? toolDefs : undefined,
+    )) {
+      if (chunk.type === "delta") {
+        roundText += chunk.text;
+        output += chunk.text;
+        await onDelta(chunk.text);
+      } else if (chunk.type === "tool_call") {
+        toolCalls.push(chunk.call);
+      }
+    }
+
+    if (toolCalls.length === 0) {
+      break;
+    }
+
+    history.push({
+      role: "assistant",
+      content: roundText,
+      tool_calls: toolCalls.map((tc) => ({
+        id: tc.id,
+        type: "function",
+        function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+      })),
+    });
+
+    for (const tc of toolCalls) {
+      const allowed = safeTools.includes(tc.name as ToolName);
+      const res = allowed
+        ? await executeTool(tc.name as ToolName, tc.args, workspaceDir)
+        : { ok: false, output: `Akış adımında "${tc.name}" aracı otomatik çalıştırılamaz.` };
+      history.push({
+        role: "tool",
+        tool_call_id: tc.id,
+        name: tc.name,
+        content: res.output,
+      });
+    }
+  }
+
+  return output.trim() || "(Çıktı yok)";
+}
+
+export function seedDefaultWorkflows(db: AppDatabase): void {
+  const seeded = db
+    .prepare("SELECT value FROM settings WHERE key = 'default_workflows_seeded'")
+    .get() as { value: string } | undefined;
+  if (seeded?.value === "1") {
+    return;
+  }
+
+  const defaults: Array<{
+    id: string;
+    name: string;
+    description: string;
+    mode: WorkflowMode;
+    steps: WorkflowStep[];
+  }> = [
+    {
+      id: "builtin-seq-code",
+      name: "Planla → Yaz → Kontrol et → Özetle",
+      description: "Sıralı kod görevi akışı. Her adımın ajan, model veya oturumlu aracını düzenleyebilirsiniz.",
+      mode: "sequential",
+      steps: [
+        {
+          id: "step-plan",
+          name: "Planla",
+          instruction: "Görevi kısa, net uygulama adımlarına böl.",
+          targetType: "agent",
+          agentId: "builtin-arastirmaci",
+          providerId: null,
+          model: null,
+          cliToolId: null,
+          systemPrompt: "",
+        },
+        {
+          id: "step-write",
+          name: "Yaz",
+          instruction: "Planı temel alarak çözümü ve kod taslağını üret.",
+          targetType: "agent",
+          agentId: "builtin-kodcu",
+          providerId: null,
+          model: null,
+          cliToolId: null,
+          systemPrompt: "",
+        },
+        {
+          id: "step-review",
+          name: "Kontrol et",
+          instruction: "Önceki adımdaki çözümü hatalar, eksikler ve kenar durumlar açısından denetle.",
+          targetType: "agent",
+          agentId: "builtin-arastirmaci",
+          providerId: null,
+          model: null,
+          cliToolId: null,
+          systemPrompt: "",
+        },
+        {
+          id: "step-summary",
+          name: "Özetle",
+          instruction: "Kullanıcı için nihai, derli toplu özeti yaz.",
+          targetType: "agent",
+          agentId: "builtin-asistan",
+          providerId: null,
+          model: null,
+          cliToolId: null,
+          systemPrompt: "",
+        },
+      ],
+    },
+    {
+      id: "builtin-team-default",
+      name: "Uzman takımı (Yönetici + Kodcu + Araştırmacı)",
+      description: "Yönetici görevi uzmanlara böler, sonuçları tek yanıtta birleştirir.",
+      mode: "team",
+      steps: [
+        {
+          id: "team-manager",
+          name: "Yönetici",
+          instruction: "Görevi uzmanlara paylaştır ve gelen çıktıları birleştir.",
+          targetType: "agent",
+          agentId: "builtin-asistan",
+          providerId: null,
+          model: null,
+          cliToolId: null,
+          systemPrompt: "",
+        },
+        {
+          id: "team-coder",
+          name: "Kodcu",
+          instruction: "Teknik uygulama, mimari ve kod çözümünü hazırla.",
+          targetType: "agent",
+          agentId: "builtin-kodcu",
+          providerId: null,
+          model: null,
+          cliToolId: null,
+          systemPrompt: "",
+        },
+        {
+          id: "team-researcher",
+          name: "Araştırmacı",
+          instruction: "Riskleri, alternatifleri ve proje bağlamını analiz et.",
+          targetType: "agent",
+          agentId: "builtin-arastirmaci",
+          providerId: null,
+          model: null,
+          cliToolId: null,
+          systemPrompt: "",
+        },
+      ],
+    },
+  ];
+
+  const insert = db.prepare(
+    `INSERT OR IGNORE INTO workflows (id, name, description, mode, steps_json)
+     VALUES (?, ?, ?, ?, ?)`,
+  );
+  for (const wf of defaults) {
+    insert.run(wf.id, wf.name, wf.description, wf.mode, JSON.stringify(wf.steps));
+  }
+  db.prepare(
+    `INSERT INTO settings (key, value) VALUES ('default_workflows_seeded', '1')
+     ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now')`,
+  ).run();
+}

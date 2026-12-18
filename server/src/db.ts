@@ -53,6 +53,46 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   FOREIGN KEY (chat_id) REFERENCES chats(id)
 );
+
+CREATE TABLE IF NOT EXISTS workflows (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  mode TEXT NOT NULL DEFAULT 'sequential',
+  steps_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS workflow_runs (
+  id TEXT PRIMARY KEY,
+  workflow_id TEXT,
+  workflow_name TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  input TEXT NOT NULL,
+  workspace_dir TEXT NOT NULL,
+  status TEXT NOT NULL,
+  final_output TEXT NOT NULL DEFAULT '',
+  error TEXT,
+  started_at TEXT NOT NULL DEFAULT (datetime('now')),
+  finished_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS workflow_run_steps (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  step_index INTEGER NOT NULL,
+  step_name TEXT NOT NULL,
+  target_type TEXT NOT NULL,
+  target_label TEXT NOT NULL,
+  prompt TEXT NOT NULL DEFAULT '',
+  output TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL,
+  error TEXT,
+  started_at TEXT,
+  finished_at TEXT,
+  FOREIGN KEY (run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
+);
 `;
 
 export function resolveDatabasePath(): string {
@@ -73,7 +113,7 @@ export function openDatabase(dbPath = resolveDatabasePath()): AppDatabase {
   db.prepare(
     `INSERT INTO settings (key, value) VALUES (?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
-  ).run("schema_version", "2");
+  ).run("schema_version", "3");
   return db;
 }
 
