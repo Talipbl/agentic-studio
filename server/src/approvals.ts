@@ -1,0 +1,77 @@
+import { randomUUID } from "node:crypto";
+import type { ToolName } from "./agents.ts";
+
+type PendingApproval = {
+  id: string;
+  chatId: string;
+  toolName: ToolName;
+  args: Record<string, unknown>;
+  resolve: (approved: boolean) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
+
+const APPROVAL_TIMEOUT_MS = 5 * 60_000;
+const pending = new Map<string, PendingApproval>();
+
+export function describeApproval(toolName: ToolName, args: Record<string, unknown>): string {
+  if (toolName === "write_file") {
+    const path = typeof args.path === "string" ? args.path : "(bilinmeyen yol)";
+    return `Dosya yaz: ${path}`;
+  }
+  if (toolName === "run_terminal") {
+    const command = typeof args.command === "string" ? args.command : "(boş komut)";
+    return `Terminal komutu: ${command}`;
+  }
+  return `Araç çalıştır: ${toolName}`;
+}
+
+export function requestApproval(input: {
+  chatId: string;
+  toolName: ToolName;
+  args: Record<string, unknown>;
+  signal: AbortSignal;
+}): { id: string; promise: Promise<boolean> } {
+  const id = randomUUID();
+
+  const promise = new Promise<boolean>((resolve) => {
+    const finish = (approved: boolean) => {
+      const entry = pending.get(id);
+      if (!entry) {
+        return;
+      }
+      clearTimeout(entry.timer);
+      pending.delete(id);
+      resolve(approved);
+    };
+
+    const timer = setTimeout(() => finish(false), APPROVAL_TIMEOUT_MS);
+
+    if (input.signal.aborted) {
+      clearTimeout(timer);
+      resolve(false);
+      return;
+    }
+
+    input.signal.addEventListener("abort", () => finish(false), { once: true });
+
+    pending.set(id, {
+      id,
+      chatId: input.chatId,
+      toolName: input.toolName,
+      args: input.args,
+      resolve: finish,
+      timer,
+    });
+  });
+
+  return { id, promise };
+}
+
+export function resolveApproval(id: string, approved: boolean): boolean {
+  const entry = pending.get(id);
+  if (!entry) {
+    return false;
+  }
+  entry.resolve(approved);
+  return true;
+}

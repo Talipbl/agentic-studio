@@ -35,7 +35,8 @@ import {
   updateAgent,
   type ToolName,
 } from "./agents.ts";
-import { executeTool, getToolDefinitions } from "./tools.ts";
+import { executeTool, getToolDefinitions, isRiskyTool } from "./tools.ts";
+import { describeApproval, requestApproval, resolveApproval } from "./approvals.ts";
 
 const host = process.env.MAR_HOST ?? "127.0.0.1";
 const port = Number(process.env.MAR_PORT ?? "47821");
@@ -149,6 +150,15 @@ app.delete("/agents/:id", (c) => {
 
 app.get("/tools", (c) => {
   return c.json({ tools: AVAILABLE_TOOLS, defaultWorkspaceDir: process.cwd() });
+});
+
+app.post("/approvals/:id", async (c) => {
+  const body = await c.req.json<{ approved?: unknown }>().catch(() => null);
+  if (!body || typeof body.approved !== "boolean") {
+    throw new HttpError(400, "approved (boolean) alanı gereklidir.");
+  }
+  const found = resolveApproval(c.req.param("id"), body.approved);
+  return found ? c.json({ ok: true }) : notFound(c, "Bekleyen onay isteği bulunamadı.");
 });
 
 // ---- Sohbetler ----
@@ -276,6 +286,30 @@ app.post("/chats/:id/messages", async (c) => {
           let result: { ok: boolean; output: string };
           if (!allowedTools.has(tc.name as ToolName)) {
             result = { ok: false, output: `Bu ajanın "${tc.name}" aracını kullanma izni yok.` };
+          } else if (isRiskyTool(tc.name as ToolName)) {
+            const toolName = tc.name as ToolName;
+            const approval = requestApproval({
+              chatId,
+              toolName,
+              args: tc.args,
+              signal: c.req.raw.signal,
+            });
+            await send({
+              type: "approval_required",
+              approvalId: approval.id,
+              toolName,
+              args: tc.args,
+              summary: describeApproval(toolName, tc.args),
+            });
+            const approved = await approval.promise;
+            if (c.req.raw.signal.aborted) {
+              return;
+            }
+            if (!approved) {
+              result = { ok: false, output: "Kullanıcı bu işlemi reddetti." };
+            } else {
+              result = await executeTool(toolName, tc.args, workspaceDir);
+            }
           } else {
             result = await executeTool(tc.name as ToolName, tc.args, workspaceDir);
           }

@@ -75,8 +75,18 @@ export type AgentsResponse = {
   availableTools: ToolInfo[];
 };
 
+export type ApprovalRequest = {
+  approvalId: string;
+  toolName: ToolName;
+  args: Record<string, unknown>;
+  summary: string;
+};
+
 export type StreamEvent =
   | { type: "delta"; text: string }
+  | { type: "tool_call"; id: string; name: ToolName; args: Record<string, unknown> }
+  | { type: "tool_result"; id: string; name: ToolName; ok: boolean; output: string }
+  | ({ type: "approval_required" } & ApprovalRequest)
   | { type: "done"; message: Message }
   | { type: "error"; message: string };
 
@@ -154,6 +164,13 @@ export function updateAgent(
 
 export function deleteAgent(id: string): Promise<{ ok: boolean }> {
   return request(`/agents/${id}`, { method: "DELETE" });
+}
+
+export function respondToApproval(approvalId: string, approved: boolean): Promise<{ ok: boolean }> {
+  return request(`/approvals/${approvalId}`, {
+    method: "POST",
+    body: JSON.stringify({ approved }),
+  });
 }
 
 export function fetchChats(): Promise<{ chats: ChatSummary[] }> {

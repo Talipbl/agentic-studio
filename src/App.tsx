@@ -8,8 +8,10 @@ import {
   fetchModels,
   fetchOllamaStatus,
   fetchProviders,
+  respondToApproval,
   sendMessage,
   type Agent,
+  type ApprovalRequest,
   type ChatSummary,
   type HealthResponse,
   type Message,
@@ -18,6 +20,7 @@ import {
   type Provider,
   type ProviderKind,
   type ToolInfo,
+  type ToolName,
 } from "./api";
 import { AgentsPanel } from "./components/AgentsPanel";
 import { ProvidersPanel } from "./components/ProvidersPanel";
@@ -25,6 +28,13 @@ import "./App.css";
 
 type ChoiceOption = ModelChoice & { key: string; label: string };
 type PanelView = "chat" | "providers" | "agents";
+type ToolActivity = {
+  id: string;
+  name: ToolName;
+  args: Record<string, unknown>;
+  status: "running" | "done" | "error";
+  output?: string;
+};
 
 const choiceKey = (choice: ModelChoice) => `${choice.providerId}|${choice.model}`;
 
@@ -48,6 +58,9 @@ function App() {
   const [panelView, setPanelView] = useState<PanelView>("chat");
   const [agents, setAgents] = useState<Agent[]>([]);
   const [availableTools, setAvailableTools] = useState<ToolInfo[]>([]);
+  const [toolActivities, setToolActivities] = useState<ToolActivity[]>([]);
+  const [pendingApproval, setPendingApproval] = useState<ApprovalRequest | null>(null);
+  const [approvalBusy, setApprovalBusy] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const threadEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -180,6 +193,8 @@ function App() {
     };
     setMessages((current) => [...current, optimistic]);
     setStreamingText("");
+    setToolActivities([]);
+    setPendingApproval(null);
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -191,6 +206,26 @@ function App() {
         (event) => {
           if (event.type === "delta") {
             setStreamingText((current) => (current ?? "") + event.text);
+          } else if (event.type === "tool_call") {
+            setToolActivities((current) => [
+              ...current,
+              { id: event.id, name: event.name, args: event.args, status: "running" },
+            ]);
+          } else if (event.type === "tool_result") {
+            setToolActivities((current) =>
+              current.map((item) =>
+                item.id === event.id
+                  ? { ...item, status: event.ok ? "done" : "error", output: event.output }
+                  : item,
+              ),
+            );
+          } else if (event.type === "approval_required") {
+            setPendingApproval({
+              approvalId: event.approvalId,
+              toolName: event.toolName,
+              args: event.args,
+              summary: event.summary,
+            });
           } else if (event.type === "error") {
             setSendError(event.message);
           }
@@ -204,8 +239,24 @@ function App() {
     } finally {
       abortRef.current = null;
       setStreamingText(null);
+      setPendingApproval(null);
       await loadMessages(chatId);
       await refreshChats();
+    }
+  }
+
+  async function decideApproval(approved: boolean) {
+    if (!pendingApproval || approvalBusy) {
+      return;
+    }
+    setApprovalBusy(true);
+    try {
+      await respondToApproval(pendingApproval.approvalId, approved);
+      setPendingApproval(null);
+    } catch (error) {
+      setSendError(error instanceof Error ? error.message : "Onay gönderilemedi.");
+    } finally {
+      setApprovalBusy(false);
     }
   }
 
@@ -336,6 +387,30 @@ function App() {
                   <p>{message.content}</p>
                 </article>
               ))}
+              {toolActivities.length > 0 && (
+                <div className="tool-log">
+                  {toolActivities.map((item) => (
+                    <div key={item.id} className={`tool-card ${item.status}`}>
+                      <div className="tool-head">
+                        <strong>{item.name}</strong>
+                        <span className="muted small">
+                          {item.status === "running"
+                            ? "Çalışıyor…"
+                            : item.status === "done"
+                              ? "Tamamlandı"
+                              : "Hata / Reddedildi"}
+                        </span>
+                      </div>
+                      <pre className="tool-args">{JSON.stringify(item.args, null, 2)}</pre>
+                      {item.output && (
+                        <pre className="tool-output">
+                          {item.output.length > 400 ? `${item.output.slice(0, 400)}…` : item.output}
+                        </pre>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
               {streamingText !== null && (
                 <article className="bubble assistant streaming">
                   <div className="role">{selectedOption?.model ?? "Asistan"}</div>
@@ -380,6 +455,35 @@ function App() {
           </>
         )}
       </main>
+
+      {pendingApproval && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="approval-title">
+          <div className="modal-card">
+            <h3 id="approval-title">İşlem onayı gerekiyor</h3>
+            <p>{pendingApproval.summary}</p>
+            <div className="muted small">Araç: {pendingApproval.toolName}</div>
+            <pre className="tool-args">{JSON.stringify(pendingApproval.args, null, 2)}</pre>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="ghost"
+                disabled={approvalBusy}
+                onClick={() => void decideApproval(false)}
+              >
+                Reddet
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={approvalBusy}
+                onClick={() => void decideApproval(true)}
+              >
+                Onayla ve çalıştır
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -375,3 +375,76 @@ a {
   color: #e6c373;
   border: 1px solid rgba(208, 162, 74, 0.35);
 }
+
+.tool-log {
+  display: grid;
+  gap: 8px;
+  max-width: 760px;
+}
+
+.tool-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #243650;
+  background: #101927;
+  display: grid;
+  gap: 6px;
+}
+
+.tool-card.error {
+  border-color: #6b3535;
+}
+
+.tool-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.tool-args,
+.tool-output {
+  margin: 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: #0a1019;
+  font-family: Consolas, monospace;
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(5, 8, 14, 0.72);
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  z-index: 50;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 540px;
+  background: #141d2c;
+  border: 1px solid #354c6e;
+  border-radius: 14px;
+  padding: 20px;
+  display: grid;
+  gap: 12px;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+button.primary {
+  background: #1f4f8a;
+  border-color: #2e6bb8;
+}
