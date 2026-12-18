@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "./db.ts";
 import { HttpError, fetchWithTimeout, type ProviderRecord } from "./providers.ts";
+import type { ToolDefinition } from "./tools.ts";
 
 export type ChatSummary = {
   id: string;
@@ -129,33 +130,124 @@ export function touchChat(
   }
 }
 
-export type ChatTurn = { role: "user" | "assistant"; content: string };
+export type ToolCallRequest = {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+};
 
-// Sağlayıcıya giden akışı ortak bir dizi olarak üretir: yalnızca metin parçaları.
+export type ChatTurn =
+  | { role: "system" | "user"; content: string }
+  | {
+      role: "assistant";
+      content: string;
+      tool_calls?: Array<{
+        id: string;
+        type: "function";
+        function: { name: string; arguments: string };
+      }>;
+    }
+  | { role: "tool"; content: string; tool_call_id?: string; name?: string };
+
+export type StreamChunk =
+  | { type: "delta"; text: string }
+  | { type: "tool_call"; call: ToolCallRequest };
+
+function parseToolArgs(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+// Sağlayıcıya giden akışı ortak bir dizi olarak üretir: metin parçaları ve araç çağrıları.
 export async function* streamCompletion(
   provider: ProviderRecord,
   model: string,
   messages: ChatTurn[],
   signal: AbortSignal,
-): AsyncGenerator<string> {
+  tools?: ToolDefinition[],
+): AsyncGenerator<StreamChunk> {
+  const hasTools = Boolean(tools && tools.length > 0);
+
   if (provider.kind === "ollama") {
+    const ollamaMessages = messages.map((turn) => {
+      if (turn.role === "assistant" && turn.tool_calls?.length) {
+        return {
+          role: "assistant",
+          content: turn.content,
+          tool_calls: turn.tool_calls.map((tc) => ({
+            function: {
+              name: tc.function.name,
+              arguments: parseToolArgs(tc.function.arguments),
+            },
+          })),
+        };
+      }
+      if (turn.role === "tool") {
+        return { role: "tool", content: turn.content };
+      }
+      return { role: turn.role, content: turn.content };
+    });
+
+    const payload: Record<string, unknown> = {
+      model,
+      messages: ollamaMessages,
+      stream: true,
+    };
+    if (hasTools) {
+      payload.tools = tools;
+    }
+
     const response = await fetchWithTimeout(
       `${provider.baseUrl}/api/chat`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model, messages, stream: true }),
+        body: JSON.stringify(payload),
         signal,
       },
       120_000,
     );
     for await (const line of readLines(response)) {
-      const chunk = JSON.parse(line) as { message?: { content?: string }; done?: boolean; error?: string };
+      const chunk = JSON.parse(line) as {
+        message?: {
+          content?: string;
+          tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: unknown } }>;
+        };
+        done?: boolean;
+        error?: string;
+      };
       if (chunk.error) {
         throw new HttpError(502, chunk.error);
       }
       if (chunk.message?.content) {
-        yield chunk.message.content;
+        yield { type: "delta", text: chunk.message.content };
+      }
+      if (chunk.message?.tool_calls?.length) {
+        for (const tc of chunk.message.tool_calls) {
+          const name = tc.function?.name;
+          if (name) {
+            yield {
+              type: "tool_call",
+              call: {
+                id: tc.id ?? `call_${randomUUID().slice(0, 8)}`,
+                name,
+                args: parseToolArgs(tc.function?.arguments),
+              },
+            };
+          }
+        }
       }
       if (chunk.done) {
         return;
@@ -168,34 +260,84 @@ export async function* streamCompletion(
   if (provider.apiKey) {
     headers.Authorization = `Bearer ${provider.apiKey}`;
   }
+  const payload: Record<string, unknown> = { model, messages, stream: true };
+  if (hasTools) {
+    payload.tools = tools;
+  }
+
   const response = await fetchWithTimeout(
     `${provider.baseUrl}/chat/completions`,
     {
       method: "POST",
       headers,
-      body: JSON.stringify({ model, messages, stream: true }),
+      body: JSON.stringify(payload),
       signal,
     },
     120_000,
   );
+
+  const pendingCalls = new Map<number, { id: string; name: string; argsText: string }>();
+
   for await (const line of readLines(response)) {
     if (!line.startsWith("data:")) {
       continue;
     }
     const data = line.slice(5).trim();
     if (data === "[DONE]") {
-      return;
+      break;
     }
     const chunk = JSON.parse(data) as {
-      choices?: Array<{ delta?: { content?: string } }>;
+      choices?: Array<{
+        delta?: {
+          content?: string;
+          tool_calls?: Array<{
+            index?: number;
+            id?: string;
+            function?: { name?: string; arguments?: string };
+          }>;
+        };
+      }>;
       error?: { message?: string };
     };
     if (chunk.error) {
       throw new HttpError(502, chunk.error.message ?? "Sağlayıcı hatası");
     }
-    const text = chunk.choices?.[0]?.delta?.content;
-    if (text) {
-      yield text;
+    const delta = chunk.choices?.[0]?.delta;
+    if (delta?.content) {
+      yield { type: "delta", text: delta.content };
+    }
+    if (delta?.tool_calls) {
+      for (const tc of delta.tool_calls) {
+        const index = tc.index ?? 0;
+        const current = pendingCalls.get(index) ?? {
+          id: tc.id ?? `call_${randomUUID().slice(0, 8)}`,
+          name: "",
+          argsText: "",
+        };
+        if (tc.id) {
+          current.id = tc.id;
+        }
+        if (tc.function?.name) {
+          current.name += tc.function.name;
+        }
+        if (tc.function?.arguments) {
+          current.argsText += tc.function.arguments;
+        }
+        pendingCalls.set(index, current);
+      }
+    }
+  }
+
+  for (const [, pending] of Array.from(pendingCalls.entries()).sort((a, b) => a[0] - b[0])) {
+    if (pending.name) {
+      yield {
+        type: "tool_call",
+        call: {
+          id: pending.id,
+          name: pending.name,
+          args: parseToolArgs(pending.argsText),
+        },
+      };
     }
   }
 }

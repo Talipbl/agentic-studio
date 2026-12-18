@@ -29,9 +29,12 @@ import {
   AVAILABLE_TOOLS,
   createAgent,
   deleteAgent,
+  getAgent,
   listAgents,
   updateAgent,
+  type ToolName,
 } from "./agents.ts";
+import { executeTool, getToolDefinitions } from "./tools.ts";
 
 const host = process.env.MAR_HOST ?? "127.0.0.1";
 const port = Number(process.env.MAR_PORT ?? "47821");
@@ -142,6 +145,10 @@ app.delete("/agents/:id", (c) => {
   return removed ? c.json({ ok: true }) : notFound(c, "Ajan bulunamadı.");
 });
 
+app.get("/tools", (c) => {
+  return c.json({ tools: AVAILABLE_TOOLS, defaultWorkspaceDir: process.cwd() });
+});
+
 // ---- Sohbetler ----
 
 app.get("/chats", (c) => {
@@ -161,7 +168,15 @@ app.get("/chats/:id/messages", (c) => {
   return c.json({ messages: listMessages(db, chatId) });
 });
 
-type SendBody = { content?: unknown; providerId?: unknown; model?: unknown };
+type SendBody = {
+  content?: unknown;
+  providerId?: unknown;
+  model?: unknown;
+  agentId?: unknown;
+  workspaceDir?: unknown;
+};
+
+const MAX_TOOL_ROUNDS = 8;
 
 app.post("/chats/:id/messages", async (c) => {
   const chatId = c.req.param("id");
@@ -171,8 +186,19 @@ app.post("/chats/:id/messages", async (c) => {
 
   const body = (await c.req.json<SendBody>().catch(() => null)) as SendBody | null;
   const content = typeof body?.content === "string" ? body.content.trim() : "";
-  const providerId = typeof body?.providerId === "string" ? body.providerId : "";
-  const model = typeof body?.model === "string" ? body.model.trim() : "";
+  const agentId = typeof body?.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : null;
+  const agent = agentId ? getAgent(db, agentId) : null;
+  if (agentId && !agent) {
+    throw new HttpError(400, "Seçilen ajan bulunamadı.");
+  }
+
+  const providerId =
+    (typeof body?.providerId === "string" && body.providerId.trim()) || agent?.providerId || "";
+  const model = (typeof body?.model === "string" && body.model.trim()) || agent?.model || "";
+  const workspaceDir =
+    typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
+      ? body.workspaceDir.trim()
+      : process.cwd();
 
   if (!content) {
     throw new HttpError(400, "Mesaj boş olamaz.");
@@ -189,24 +215,87 @@ app.post("/chats/:id/messages", async (c) => {
   appendMessage(db, chatId, "user", content, null);
   touchChat(db, chatId, providerId, model, content);
 
-  const history: ChatTurn[] = listMessages(db, chatId).map((message) => ({
-    role: message.role,
-    content: message.content,
-  }));
+  const history: ChatTurn[] = [];
+  if (agent?.systemPrompt) {
+    history.push({ role: "system", content: agent.systemPrompt });
+  }
+  for (const message of listMessages(db, chatId)) {
+    history.push({ role: message.role, content: message.content });
+  }
+
+  const allowedTools = new Set<ToolName>(agent?.tools ?? []);
+  const toolDefs = getToolDefinitions(Array.from(allowedTools));
 
   return streamSSE(c, async (stream) => {
     const send = (payload: Record<string, unknown>) =>
       stream.writeSSE({ data: JSON.stringify(payload) });
 
-    let answer = "";
+    let fullAnswer = "";
     try {
-      const generator = streamCompletion(provider, model, history, c.req.raw.signal);
-      for await (const text of generator) {
-        answer += text;
-        await send({ type: "delta", text });
+      for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+        let roundText = "";
+        const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
+
+        const generator = streamCompletion(
+          provider,
+          model,
+          history,
+          c.req.raw.signal,
+          toolDefs.length > 0 ? toolDefs : undefined,
+        );
+
+        for await (const chunk of generator) {
+          if (chunk.type === "delta") {
+            roundText += chunk.text;
+            fullAnswer += chunk.text;
+            await send({ type: "delta", text: chunk.text });
+          } else if (chunk.type === "tool_call") {
+            toolCalls.push(chunk.call);
+          }
+        }
+
+        if (toolCalls.length === 0) {
+          break;
+        }
+
+        history.push({
+          role: "assistant",
+          content: roundText,
+          tool_calls: toolCalls.map((tc) => ({
+            id: tc.id,
+            type: "function",
+            function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+          })),
+        });
+
+        for (const tc of toolCalls) {
+          await send({ type: "tool_call", id: tc.id, name: tc.name, args: tc.args });
+
+          let result: { ok: boolean; output: string };
+          if (!allowedTools.has(tc.name as ToolName)) {
+            result = { ok: false, output: `Bu ajanın "${tc.name}" aracını kullanma izni yok.` };
+          } else {
+            result = await executeTool(tc.name as ToolName, tc.args, workspaceDir);
+          }
+
+          await send({
+            type: "tool_result",
+            id: tc.id,
+            name: tc.name,
+            ok: result.ok,
+            output: result.output,
+          });
+
+          history.push({
+            role: "tool",
+            tool_call_id: tc.id,
+            name: tc.name,
+            content: result.output,
+          });
+        }
       }
 
-      const saved = appendMessage(db, chatId, "assistant", answer, model);
+      const saved = appendMessage(db, chatId, "assistant", fullAnswer, model);
       touchChat(db, chatId, providerId, model);
       await send({ type: "done", message: saved });
     } catch (error) {
