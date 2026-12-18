@@ -6,6 +6,7 @@ import type { ToolDefinition } from "./tools.ts";
 export type ChatSummary = {
   id: string;
   title: string;
+  agentId: string | null;
   providerId: string | null;
   model: string | null;
   updatedAt: string;
@@ -23,6 +24,7 @@ export type MessageView = {
 type ChatRow = {
   id: string;
   title: string;
+  agent_id: string | null;
   provider_id: string | null;
   model: string | null;
   updated_at: string;
@@ -43,6 +45,7 @@ function toChat(row: ChatRow): ChatSummary {
   return {
     id: row.id,
     title: row.title,
+    agentId: row.agent_id,
     providerId: row.provider_id,
     model: row.model,
     updatedAt: row.updated_at,
@@ -62,7 +65,7 @@ function toMessage(row: MessageRow): MessageView {
 
 export function listChats(db: AppDatabase): ChatSummary[] {
   const rows = db
-    .prepare("SELECT id, title, provider_id, model, updated_at FROM chats ORDER BY updated_at DESC")
+    .prepare("SELECT id, title, agent_id, provider_id, model, updated_at FROM chats ORDER BY updated_at DESC")
     .all() as ChatRow[];
   return rows.map(toChat);
 }
@@ -72,7 +75,9 @@ export function createChat(db: AppDatabase, title?: string): ChatSummary {
   const cleanTitle = title?.trim() || DEFAULT_TITLE;
   db.prepare("INSERT INTO chats (id, title) VALUES (?, ?)").run(id, cleanTitle);
   return toChat(
-    db.prepare("SELECT id, title, provider_id, model, updated_at FROM chats WHERE id = ?").get(id) as ChatRow,
+    db
+      .prepare("SELECT id, title, agent_id, provider_id, model, updated_at FROM chats WHERE id = ?")
+      .get(id) as ChatRow,
   );
 }
 
@@ -116,10 +121,11 @@ export function touchChat(
   providerId: string,
   model: string,
   firstUserMessage?: string,
+  agentId: string | null = null,
 ): void {
   db.prepare(
-    `UPDATE chats SET provider_id = ?, model = ?, updated_at = datetime('now') WHERE id = ?`,
-  ).run(providerId, model, chatId);
+    `UPDATE chats SET agent_id = ?, provider_id = ?, model = ?, updated_at = datetime('now') WHERE id = ?`,
+  ).run(agentId, providerId, model, chatId);
 
   if (firstUserMessage) {
     const current = db.prepare("SELECT title FROM chats WHERE id = ?").get(chatId) as { title: string };

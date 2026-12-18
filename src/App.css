@@ -176,13 +176,25 @@ a {
 .toolbar {
   padding: 14px 20px;
   border-bottom: 1px solid #1d2a3c;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  align-items: center;
 }
 
-.model-picker {
+.picker {
   display: flex;
   align-items: center;
-  gap: 10px;
-  max-width: 480px;
+  gap: 8px;
+  min-width: 220px;
+  flex: 1 1 240px;
+  max-width: 360px;
+  font-size: 0.9rem;
+  color: #b7c3d4;
+}
+
+.workspace-picker {
+  max-width: 420px;
 }
 
 .empty-state {

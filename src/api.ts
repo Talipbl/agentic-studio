@@ -28,6 +28,7 @@ export type ProvidersResponse = {
 export type ChatSummary = {
   id: string;
   title: string;
+  agentId: string | null;
   providerId: string | null;
   model: string | null;
   updatedAt: string;
@@ -173,6 +174,10 @@ export function respondToApproval(approvalId: string, approved: boolean): Promis
   });
 }
 
+export function fetchTools(): Promise<{ tools: ToolInfo[]; defaultWorkspaceDir: string }> {
+  return request("/tools");
+}
+
 export function fetchChats(): Promise<{ chats: ChatSummary[] }> {
   return request("/chats");
 }
@@ -188,7 +193,13 @@ export function fetchMessages(chatId: string): Promise<{ messages: Message[] }> 
 // Mesajı gönderir ve SSE akışını olay olay işler.
 export async function sendMessage(
   chatId: string,
-  payload: { content: string; providerId: string; model: string },
+  payload: {
+    content: string;
+    providerId: string;
+    model: string;
+    agentId?: string | null;
+    workspaceDir?: string;
+  },
   onEvent: (event: StreamEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {

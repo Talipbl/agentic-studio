@@ -225,7 +225,7 @@ app.post("/chats/:id/messages", async (c) => {
   }
 
   appendMessage(db, chatId, "user", content, null);
-  touchChat(db, chatId, providerId, model, content);
+  touchChat(db, chatId, providerId, model, content, agent?.id ?? null);
 
   const history: ChatTurn[] = [];
   if (agent?.systemPrompt) {
@@ -331,8 +331,9 @@ app.post("/chats/:id/messages", async (c) => {
         }
       }
 
-      const saved = appendMessage(db, chatId, "assistant", fullAnswer, model);
-      touchChat(db, chatId, providerId, model);
+      const authorLabel = agent ? `${agent.name} · ${model}` : model;
+      const saved = appendMessage(db, chatId, "assistant", fullAnswer, authorLabel);
+      touchChat(db, chatId, providerId, model, undefined, agent?.id ?? null);
       await send({ type: "done", message: saved });
     } catch (error) {
       if (c.req.raw.signal.aborted) {

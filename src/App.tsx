@@ -8,6 +8,7 @@ import {
   fetchModels,
   fetchOllamaStatus,
   fetchProviders,
+  fetchTools,
   respondToApproval,
   sendMessage,
   type Agent,
@@ -58,6 +59,8 @@ function App() {
   const [panelView, setPanelView] = useState<PanelView>("chat");
   const [agents, setAgents] = useState<Agent[]>([]);
   const [availableTools, setAvailableTools] = useState<ToolInfo[]>([]);
+  const [selectedAgentId, setSelectedAgentId] = useState("");
+  const [workspaceDir, setWorkspaceDir] = useState("");
   const [toolActivities, setToolActivities] = useState<ToolActivity[]>([]);
   const [pendingApproval, setPendingApproval] = useState<ApprovalRequest | null>(null);
   const [approvalBusy, setApprovalBusy] = useState(false);
@@ -67,6 +70,11 @@ function App() {
   const selectedOption = useMemo(
     () => options.find((option) => option.key === selectedKey) ?? null,
     [options, selectedKey],
+  );
+
+  const selectedAgent = useMemo(
+    () => agents.find((agent) => agent.id === selectedAgentId) ?? null,
+    [agents, selectedAgentId],
   );
 
   const refreshHealth = useCallback(async () => {
@@ -134,11 +142,14 @@ function App() {
     void refreshOllama();
     void refreshChats().catch(() => undefined);
     void refreshAgents().catch(() => undefined);
+    void fetchTools()
+      .then((data) => setWorkspaceDir((current) => current || data.defaultWorkspaceDir))
+      .catch(() => undefined);
     const timer = window.setInterval(() => void refreshHealth(), 5000);
     return () => window.clearInterval(timer);
   }, [refreshHealth, refreshProviders, refreshOllama, refreshChats, refreshAgents]);
 
-  // Sohbet seçildiğinde mesajları ve o sohbetin son modelini yükle.
+  // Sohbet seçildiğinde mesajları, son ajanı ve son modeli yükle.
   useEffect(() => {
     if (!activeChatId) {
       setMessages([]);
@@ -146,11 +157,25 @@ function App() {
     }
     void loadMessages(activeChatId);
     const chat = chats.find((item) => item.id === activeChatId);
-    if (chat?.providerId && chat.model) {
-      setSelectedKey(choiceKey({ providerId: chat.providerId, model: chat.model }));
+    if (chat) {
+      setSelectedAgentId(chat.agentId ?? "");
+      if (chat.providerId && chat.model) {
+        setSelectedKey(choiceKey({ providerId: chat.providerId, model: chat.model }));
+      }
     }
     // chats bilinçli olarak bağımlılıkta değil: yalnızca sohbet değişince çalışır.
   }, [activeChatId, loadMessages]);
+
+  function handleAgentChange(nextId: string) {
+    setSelectedAgentId(nextId);
+    const nextAgent = agents.find((agent) => agent.id === nextId);
+    if (nextAgent?.providerId && nextAgent.model) {
+      const nextKey = choiceKey({ providerId: nextAgent.providerId, model: nextAgent.model });
+      if (options.some((option) => option.key === nextKey)) {
+        setSelectedKey(nextKey);
+      }
+    }
+  }
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -202,7 +227,13 @@ function App() {
     try {
       await sendMessage(
         chatId,
-        { content, providerId: selectedOption.providerId, model: selectedOption.model },
+        {
+          content,
+          providerId: selectedOption.providerId,
+          model: selectedOption.model,
+          agentId: selectedAgentId || null,
+          workspaceDir: workspaceDir.trim() || undefined,
+        },
         (event) => {
           if (event.type === "delta") {
             setStreamingText((current) => (current ?? "") + event.text);
@@ -342,7 +373,22 @@ function App() {
         ) : (
           <>
             <header className="toolbar">
-              <label className="model-picker">
+              <label className="picker">
+                Ajan
+                <select
+                  value={selectedAgentId}
+                  onChange={(e) => handleAgentChange(e.target.value)}
+                >
+                  <option value="">Ajan yok (yalnızca model)</option>
+                  {agents.map((agent) => (
+                    <option key={agent.id} value={agent.id}>
+                      {agent.name} · {agent.role}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="picker">
                 Model
                 <select
                   value={selectedKey}
@@ -357,6 +403,17 @@ function App() {
                   ))}
                 </select>
               </label>
+
+              {selectedAgent && selectedAgent.tools.length > 0 && (
+                <label className="picker workspace-picker">
+                  Klasör
+                  <input
+                    value={workspaceDir}
+                    onChange={(e) => setWorkspaceDir(e.target.value)}
+                    placeholder="Çalışma klasörü"
+                  />
+                </label>
+              )}
             </header>
 
             {noProviders && (
@@ -413,7 +470,11 @@ function App() {
               )}
               {streamingText !== null && (
                 <article className="bubble assistant streaming">
-                  <div className="role">{selectedOption?.model ?? "Asistan"}</div>
+                  <div className="role">
+                    {selectedAgent
+                      ? `${selectedAgent.name} · ${selectedOption?.model ?? ""}`
+                      : (selectedOption?.model ?? "Asistan")}
+                  </div>
                   <p>{streamingText || "…"}</p>
                 </article>
               )}
