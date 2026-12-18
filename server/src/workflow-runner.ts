@@ -45,6 +45,180 @@ export type RunOptions = {
   fallbackModel: FallbackModel;
 };
 
+export type WorkflowRunSummary = {
+  id: string;
+  workflowId: string | null;
+  workflowName: string;
+  mode: WorkflowMode;
+  input: string;
+  workspaceDir: string;
+  status: WorkflowRunStatus;
+  finalOutput: string;
+  error: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+};
+
+export type WorkflowRunStepView = {
+  id: string;
+  runId: string;
+  stepIndex: number;
+  stepName: string;
+  targetType: string;
+  targetLabel: string;
+  prompt: string;
+  output: string;
+  status: WorkflowStepRunStatus;
+  error: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+};
+
+export type WorkflowRunDetail = {
+  run: WorkflowRunSummary;
+  steps: WorkflowRunStepView[];
+};
+
+type RunRow = {
+  id: string;
+  workflow_id: string | null;
+  workflow_name: string;
+  mode: WorkflowMode;
+  input: string;
+  workspace_dir: string;
+  status: WorkflowRunStatus;
+  final_output: string;
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
+};
+
+type RunStepRow = {
+  id: string;
+  run_id: string;
+  step_index: number;
+  step_name: string;
+  target_type: string;
+  target_label: string;
+  prompt: string;
+  output: string;
+  status: WorkflowStepRunStatus;
+  error: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+};
+
+const activeRuns = new Map<string, AbortController>();
+
+function bindRunController(runId: string, externalSignal: AbortSignal): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  activeRuns.set(runId, controller);
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal.aborted) {
+    controller.abort();
+  } else {
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+      activeRuns.delete(runId);
+    },
+  };
+}
+
+export function cancelWorkflowRun(db: AppDatabase, runId: string): boolean {
+  const controller = activeRuns.get(runId);
+  if (controller) {
+    controller.abort();
+    markRemainingStepsCancelled(db, runId);
+    markRunFinished(db, runId, "cancelled", "", "Akış kullanıcı tarafından iptal edildi.");
+    return true;
+  }
+  const existing = db
+    .prepare("SELECT status FROM workflow_runs WHERE id = ?")
+    .get(runId) as { status: string } | undefined;
+  if (!existing) {
+    return false;
+  }
+  if (existing.status === "running") {
+    markRemainingStepsCancelled(db, runId);
+    markRunFinished(db, runId, "cancelled", "", "Akış kullanıcı tarafından iptal edildi.");
+  }
+  return true;
+}
+
+function toRunSummary(row: RunRow): WorkflowRunSummary {
+  return {
+    id: row.id,
+    workflowId: row.workflow_id,
+    workflowName: row.workflow_name,
+    mode: row.mode,
+    input: row.input,
+    workspaceDir: row.workspace_dir,
+    status: row.status,
+    finalOutput: row.final_output,
+    error: row.error,
+    startedAt: row.started_at,
+    finishedAt: row.finished_at,
+  };
+}
+
+function toRunStep(row: RunStepRow): WorkflowRunStepView {
+  return {
+    id: row.id,
+    runId: row.run_id,
+    stepIndex: row.step_index,
+    stepName: row.step_name,
+    targetType: row.target_type,
+    targetLabel: row.target_label,
+    prompt: row.prompt,
+    output: row.output,
+    status: row.status,
+    error: row.error,
+    startedAt: row.started_at,
+    finishedAt: row.finished_at,
+  };
+}
+
+export function listWorkflowRuns(db: AppDatabase, limit = 30): WorkflowRunSummary[] {
+  const rows = db
+    .prepare(
+      `SELECT id, workflow_id, workflow_name, mode, input, workspace_dir, status, final_output, error, started_at, finished_at
+       FROM workflow_runs ORDER BY started_at DESC, rowid DESC LIMIT ?`,
+    )
+    .all(limit) as RunRow[];
+  return rows.map(toRunSummary);
+}
+
+export function getWorkflowRun(db: AppDatabase, runId: string): WorkflowRunDetail | null {
+  const runRow = db
+    .prepare(
+      `SELECT id, workflow_id, workflow_name, mode, input, workspace_dir, status, final_output, error, started_at, finished_at
+       FROM workflow_runs WHERE id = ?`,
+    )
+    .get(runId) as RunRow | undefined;
+  if (!runRow) {
+    return null;
+  }
+  const stepRows = db
+    .prepare(
+      `SELECT id, run_id, step_index, step_name, target_type, target_label, prompt, output, status, error, started_at, finished_at
+       FROM workflow_run_steps WHERE run_id = ? ORDER BY step_index ASC`,
+    )
+    .all(runId) as RunStepRow[];
+  return {
+    run: toRunSummary(runRow),
+    steps: stepRows.map(toRunStep),
+  };
+}
+
 export function createRunRecord(
   db: AppDatabase,
   workflow: WorkflowView,
@@ -154,117 +328,122 @@ export async function runSequentialWorkflow(
     options.workspaceDir,
     planned,
   );
+  const { signal, cleanup } = bindRunController(runId, options.signal);
 
-  await onEvent({
-    type: "run_start",
-    runId,
-    workflowId: workflow.id,
-    workflowName: workflow.name,
-    mode: workflow.mode,
-    steps: planned.map((item, stepIndex) => ({ stepIndex, ...item })),
-  });
-
-  const previousOutputs: Array<{ name: string; output: string }> = [];
-
-  for (let i = 0; i < workflow.steps.length; i++) {
-    if (options.signal.aborted) {
-      markRemainingStepsCancelled(db, runId);
-      const partial = previousOutputs[previousOutputs.length - 1]?.output ?? "";
-      markRunFinished(db, runId, "cancelled", partial, "Akış kullanıcı tarafından iptal edildi.");
-      await onEvent({
-        type: "run_done",
-        runId,
-        status: "cancelled",
-        finalOutput: partial,
-        error: "Akış kullanıcı tarafından iptal edildi.",
-      });
-      return runId;
-    }
-
-    const step = workflow.steps[i];
-    const stepId = stepIds[i];
-    const targetLabel = planned[i].targetLabel;
-    const prompt = buildSequentialPrompt(options.input, step, previousOutputs);
-
-    markStepRunning(db, stepId, prompt);
+  try {
     await onEvent({
-      type: "step_start",
+      type: "run_start",
       runId,
-      stepIndex: i,
-      stepName: step.name,
-      targetLabel,
+      workflowId: workflow.id,
+      workflowName: workflow.name,
+      mode: workflow.mode,
+      steps: planned.map((item, stepIndex) => ({ stepIndex, ...item })),
     });
 
-    let partialOutput = "";
-    try {
-      const output = await executeStepTarget(
-        db,
-        step,
-        prompt,
-        options.workspaceDir,
-        options.signal,
-        options.fallbackModel,
-        async (text) => {
-          partialOutput += text;
-          await onEvent({ type: "step_delta", runId, stepIndex: i, text });
-        },
-      );
+    const previousOutputs: Array<{ name: string; output: string }> = [];
 
-      if (options.signal.aborted) {
-        markStepFinished(db, stepId, "cancelled", partialOutput, "İptal edildi.");
+    for (let i = 0; i < workflow.steps.length; i++) {
+      if (signal.aborted) {
         markRemainingStepsCancelled(db, runId);
-        markRunFinished(db, runId, "cancelled", partialOutput, "Akış kullanıcı tarafından iptal edildi.");
+        const partial = previousOutputs[previousOutputs.length - 1]?.output ?? "";
+        markRunFinished(db, runId, "cancelled", partial, "Akış kullanıcı tarafından iptal edildi.");
         await onEvent({
           type: "run_done",
           runId,
           status: "cancelled",
-          finalOutput: partialOutput,
+          finalOutput: partial,
           error: "Akış kullanıcı tarafından iptal edildi.",
         });
         return runId;
       }
 
-      markStepFinished(db, stepId, "completed", output);
-      previousOutputs.push({ name: step.name, output });
-      await onEvent({ type: "step_done", runId, stepIndex: i, output });
-    } catch (error) {
-      if (options.signal.aborted) {
-        markStepFinished(db, stepId, "cancelled", partialOutput, "İptal edildi.");
-        markRemainingStepsCancelled(db, runId);
-        markRunFinished(db, runId, "cancelled", partialOutput, "Akış kullanıcı tarafından iptal edildi.");
-        await onEvent({
-          type: "run_done",
-          runId,
-          status: "cancelled",
-          finalOutput: partialOutput,
-          error: "Akış kullanıcı tarafından iptal edildi.",
-        });
-        return runId;
-      }
-      const message = error instanceof Error ? error.message : "Adım çalıştırılırken hata oluştu.";
-      markStepFinished(db, stepId, "failed", partialOutput, message);
-      markRunFinished(db, runId, "failed", partialOutput, message);
-      await onEvent({ type: "step_error", runId, stepIndex: i, message });
+      const step = workflow.steps[i];
+      const stepId = stepIds[i];
+      const targetLabel = planned[i].targetLabel;
+      const prompt = buildSequentialPrompt(options.input, step, previousOutputs);
+
+      markStepRunning(db, stepId, prompt);
       await onEvent({
-        type: "run_done",
+        type: "step_start",
         runId,
-        status: "failed",
-        finalOutput: partialOutput,
-        error: message,
+        stepIndex: i,
+        stepName: step.name,
+        targetLabel,
       });
-      return runId;
-    }
-  }
 
-  const finalOutput = previousOutputs[previousOutputs.length - 1]?.output ?? "";
-  markRunFinished(db, runId, "completed", finalOutput);
-  await onEvent({
-    type: "run_done",
-    runId,
-    status: "completed",
-    finalOutput,
-  });
-  return runId;
+      let partialOutput = "";
+      try {
+        const output = await executeStepTarget(
+          db,
+          step,
+          prompt,
+          options.workspaceDir,
+          signal,
+          options.fallbackModel,
+          async (text) => {
+            partialOutput += text;
+            await onEvent({ type: "step_delta", runId, stepIndex: i, text });
+          },
+        );
+
+        if (signal.aborted) {
+          markStepFinished(db, stepId, "cancelled", partialOutput, "İptal edildi.");
+          markRemainingStepsCancelled(db, runId);
+          markRunFinished(db, runId, "cancelled", partialOutput, "Akış kullanıcı tarafından iptal edildi.");
+          await onEvent({
+            type: "run_done",
+            runId,
+            status: "cancelled",
+            finalOutput: partialOutput,
+            error: "Akış kullanıcı tarafından iptal edildi.",
+          });
+          return runId;
+        }
+
+        markStepFinished(db, stepId, "completed", output);
+        previousOutputs.push({ name: step.name, output });
+        await onEvent({ type: "step_done", runId, stepIndex: i, output });
+      } catch (error) {
+        if (signal.aborted) {
+          markStepFinished(db, stepId, "cancelled", partialOutput, "İptal edildi.");
+          markRemainingStepsCancelled(db, runId);
+          markRunFinished(db, runId, "cancelled", partialOutput, "Akış kullanıcı tarafından iptal edildi.");
+          await onEvent({
+            type: "run_done",
+            runId,
+            status: "cancelled",
+            finalOutput: partialOutput,
+            error: "Akış kullanıcı tarafından iptal edildi.",
+          });
+          return runId;
+        }
+        const message = error instanceof Error ? error.message : "Adım çalıştırılırken hata oluştu.";
+        markStepFinished(db, stepId, "failed", partialOutput, message);
+        markRunFinished(db, runId, "failed", partialOutput, message);
+        await onEvent({ type: "step_error", runId, stepIndex: i, message });
+        await onEvent({
+          type: "run_done",
+          runId,
+          status: "failed",
+          finalOutput: partialOutput,
+          error: message,
+        });
+        return runId;
+      }
+    }
+
+    const finalOutput = previousOutputs[previousOutputs.length - 1]?.output ?? "";
+    markRunFinished(db, runId, "completed", finalOutput);
+    await onEvent({
+      type: "run_done",
+      runId,
+      status: "completed",
+      finalOutput,
+    });
+    return runId;
+  } finally {
+    cleanup();
+  }
 }
 
 function extractDelegatedTasks(
@@ -352,189 +531,194 @@ export async function runTeamWorkflow(
     options.workspaceDir,
     planned,
   );
+  const { signal, cleanup } = bindRunController(runId, options.signal);
 
-  await onEvent({
-    type: "run_start",
-    runId,
-    workflowId: workflow.id,
-    workflowName: workflow.name,
-    mode: workflow.mode,
-    steps: planned.map((item, stepIndex) => ({ stepIndex, ...item })),
-  });
-
-  const cancelRun = async (partial: string) => {
-    markRemainingStepsCancelled(db, runId);
-    markRunFinished(db, runId, "cancelled", partial, "Akış kullanıcı tarafından iptal edildi.");
+  try {
     await onEvent({
-      type: "run_done",
+      type: "run_start",
       runId,
-      status: "cancelled",
-      finalOutput: partial,
-      error: "Akış kullanıcı tarafından iptal edildi.",
+      workflowId: workflow.id,
+      workflowName: workflow.name,
+      mode: workflow.mode,
+      steps: planned.map((item, stepIndex) => ({ stepIndex, ...item })),
     });
-    return runId;
-  };
 
-  // 1. Yönetici görevi böler
-  const specialistCatalog = specialists
-    .map((s) => `- ${s.name}: ${s.instruction || "Uzman"}`)
-    .join("\n");
-  const planPrompt = [
-    `Ana görev:\n${options.input}`,
-    `Takımındaki uzmanlar:\n${specialistCatalog}`,
-    `Görevi bu uzmanlara böl. Mümkünse aşağıdaki JSON biçiminde yanıt ver:\n{"tasks": [{"specialist": "Uzman Adı", "prompt": "Uzmana özel alt görev"}]}`,
-  ].join("\n\n");
-
-  markStepRunning(db, stepIds[0], planPrompt);
-  await onEvent({
-    type: "step_start",
-    runId,
-    stepIndex: 0,
-    stepName: planned[0].stepName,
-    targetLabel: planned[0].targetLabel,
-  });
-
-  let managerPlan = "";
-  try {
-    managerPlan = await executeStepTarget(
-      db,
-      manager,
-      planPrompt,
-      options.workspaceDir,
-      options.signal,
-      options.fallbackModel,
-      async (text) => {
-        await onEvent({ type: "step_delta", runId, stepIndex: 0, text });
-      },
-    );
-    if (options.signal.aborted) {
-      return cancelRun(managerPlan);
-    }
-    markStepFinished(db, stepIds[0], "completed", managerPlan);
-    await onEvent({ type: "step_done", runId, stepIndex: 0, output: managerPlan });
-  } catch (error) {
-    if (options.signal.aborted) {
-      return cancelRun(managerPlan);
-    }
-    const message = error instanceof Error ? error.message : "Yönetici adımı başarısız oldu.";
-    markStepFinished(db, stepIds[0], "failed", managerPlan, message);
-    markRunFinished(db, runId, "failed", managerPlan, message);
-    await onEvent({ type: "step_error", runId, stepIndex: 0, message });
-    await onEvent({ type: "run_done", runId, status: "failed", finalOutput: managerPlan, error: message });
-    return runId;
-  }
-
-  // 2. Uzmanlar alt görevlerini paralel yürütür
-  const delegated = extractDelegatedTasks(managerPlan, specialists, options.input);
-  const specialistResults: Array<{ name: string; output: string }> = new Array(specialists.length);
-  let specialistError: string | null = null;
-
-  await Promise.all(
-    specialists.map(async (spec, idx) => {
-      const stepIndex = idx + 1;
-      const stepId = stepIds[stepIndex];
-      const specPrompt = delegated.get(spec.id) ?? options.input;
-
-      markStepRunning(db, stepId, specPrompt);
+    const cancelRun = async (partial: string) => {
+      markRemainingStepsCancelled(db, runId);
+      markRunFinished(db, runId, "cancelled", partial, "Akış kullanıcı tarafından iptal edildi.");
       await onEvent({
-        type: "step_start",
+        type: "run_done",
         runId,
-        stepIndex,
-        stepName: planned[stepIndex].stepName,
-        targetLabel: planned[stepIndex].targetLabel,
+        status: "cancelled",
+        finalOutput: partial,
+        error: "Akış kullanıcı tarafından iptal edildi.",
       });
+      return runId;
+    };
 
-      let partial = "";
-      try {
-        const output = await executeStepTarget(
-          db,
-          spec,
-          specPrompt,
-          options.workspaceDir,
-          options.signal,
-          options.fallbackModel,
-          async (text) => {
-            partial += text;
-            await onEvent({ type: "step_delta", runId, stepIndex, text });
-          },
-        );
-        if (options.signal.aborted) {
-          markStepFinished(db, stepId, "cancelled", partial, "İptal edildi.");
-          return;
-        }
-        markStepFinished(db, stepId, "completed", output);
-        specialistResults[idx] = { name: spec.name, output };
-        await onEvent({ type: "step_done", runId, stepIndex, output });
-      } catch (error) {
-        if (options.signal.aborted) {
-          markStepFinished(db, stepId, "cancelled", partial, "İptal edildi.");
-          return;
-        }
-        const message = error instanceof Error ? error.message : "Uzman adımı başarısız oldu.";
-        specialistError = specialistError ?? `${spec.name}: ${message}`;
-        markStepFinished(db, stepId, "failed", partial, message);
-        specialistResults[idx] = { name: spec.name, output: `[Hata: ${message}]` };
-        await onEvent({ type: "step_error", runId, stepIndex, message });
+    // 1. Yönetici görevi böler
+    const specialistCatalog = specialists
+      .map((s) => `- ${s.name}: ${s.instruction || "Uzman"}`)
+      .join("\n");
+    const planPrompt = [
+      `Ana görev:\n${options.input}`,
+      `Takımındaki uzmanlar:\n${specialistCatalog}`,
+      `Görevi bu uzmanlara böl. Mümkünse aşağıdaki JSON biçiminde yanıt ver:\n{"tasks": [{"specialist": "Uzman Adı", "prompt": "Uzmana özel alt görev"}]}`,
+    ].join("\n\n");
+
+    markStepRunning(db, stepIds[0], planPrompt);
+    await onEvent({
+      type: "step_start",
+      runId,
+      stepIndex: 0,
+      stepName: planned[0].stepName,
+      targetLabel: planned[0].targetLabel,
+    });
+
+    let managerPlan = "";
+    try {
+      managerPlan = await executeStepTarget(
+        db,
+        manager,
+        planPrompt,
+        options.workspaceDir,
+        signal,
+        options.fallbackModel,
+        async (text) => {
+          await onEvent({ type: "step_delta", runId, stepIndex: 0, text });
+        },
+      );
+      if (signal.aborted) {
+        return cancelRun(managerPlan);
       }
-    }),
-  );
+      markStepFinished(db, stepIds[0], "completed", managerPlan);
+      await onEvent({ type: "step_done", runId, stepIndex: 0, output: managerPlan });
+    } catch (error) {
+      if (signal.aborted) {
+        return cancelRun(managerPlan);
+      }
+      const message = error instanceof Error ? error.message : "Yönetici adımı başarısız oldu.";
+      markStepFinished(db, stepIds[0], "failed", managerPlan, message);
+      markRunFinished(db, runId, "failed", managerPlan, message);
+      await onEvent({ type: "step_error", runId, stepIndex: 0, message });
+      await onEvent({ type: "run_done", runId, status: "failed", finalOutput: managerPlan, error: message });
+      return runId;
+    }
 
-  if (options.signal.aborted) {
-    return cancelRun("");
-  }
+    // 2. Uzmanlar alt görevlerini paralel yürütür
+    const delegated = extractDelegatedTasks(managerPlan, specialists, options.input);
+    const specialistResults: Array<{ name: string; output: string }> = new Array(specialists.length);
+    let specialistError: string | null = null;
 
-  // 3. Yönetici uzman çıktılarını birleştirir
-  const synthIndex = specialists.length + 1;
-  const synthStepId = stepIds[synthIndex];
-  const combinedSpecialistText = specialistResults
-    .filter(Boolean)
-    .map((item) => `### ${item.name}\n${item.output}`)
-    .join("\n\n");
-  const synthPrompt = [
-    `Ana görev:\n${options.input}`,
-    `Uzmanlardan gelen sonuçlar:\n${combinedSpecialistText}`,
-    `Tüm uzman çıktılarını çelişkileri gidererek tek, tutarlı ve uygulanabilir bir final yanıtında birleştir.`,
-  ].join("\n\n---\n\n");
+    await Promise.all(
+      specialists.map(async (spec, idx) => {
+        const stepIndex = idx + 1;
+        const stepId = stepIds[stepIndex];
+        const specPrompt = delegated.get(spec.id) ?? options.input;
 
-  markStepRunning(db, synthStepId, synthPrompt);
-  await onEvent({
-    type: "step_start",
-    runId,
-    stepIndex: synthIndex,
-    stepName: planned[synthIndex].stepName,
-    targetLabel: planned[synthIndex].targetLabel,
-  });
+        markStepRunning(db, stepId, specPrompt);
+        await onEvent({
+          type: "step_start",
+          runId,
+          stepIndex,
+          stepName: planned[stepIndex].stepName,
+          targetLabel: planned[stepIndex].targetLabel,
+        });
 
-  let finalOutput = "";
-  try {
-    finalOutput = await executeStepTarget(
-      db,
-      manager,
-      synthPrompt,
-      options.workspaceDir,
-      options.signal,
-      options.fallbackModel,
-      async (text) => {
-        await onEvent({ type: "step_delta", runId, stepIndex: synthIndex, text });
-      },
+        let partial = "";
+        try {
+          const output = await executeStepTarget(
+            db,
+            spec,
+            specPrompt,
+            options.workspaceDir,
+            signal,
+            options.fallbackModel,
+            async (text) => {
+              partial += text;
+              await onEvent({ type: "step_delta", runId, stepIndex, text });
+            },
+          );
+          if (signal.aborted) {
+            markStepFinished(db, stepId, "cancelled", partial, "İptal edildi.");
+            return;
+          }
+          markStepFinished(db, stepId, "completed", output);
+          specialistResults[idx] = { name: spec.name, output };
+          await onEvent({ type: "step_done", runId, stepIndex, output });
+        } catch (error) {
+          if (signal.aborted) {
+            markStepFinished(db, stepId, "cancelled", partial, "İptal edildi.");
+            return;
+          }
+          const message = error instanceof Error ? error.message : "Uzman adımı başarısız oldu.";
+          specialistError = specialistError ?? `${spec.name}: ${message}`;
+          markStepFinished(db, stepId, "failed", partial, message);
+          specialistResults[idx] = { name: spec.name, output: `[Hata: ${message}]` };
+          await onEvent({ type: "step_error", runId, stepIndex, message });
+        }
+      }),
     );
-    if (options.signal.aborted) {
-      return cancelRun(finalOutput);
-    }
-    markStepFinished(db, synthStepId, "completed", finalOutput);
-    await onEvent({ type: "step_done", runId, stepIndex: synthIndex, output: finalOutput });
-    markRunFinished(db, runId, "completed", finalOutput, specialistError);
-    await onEvent({ type: "run_done", runId, status: "completed", finalOutput });
-  } catch (error) {
-    if (options.signal.aborted) {
-      return cancelRun(finalOutput);
-    }
-    const message = error instanceof Error ? error.message : "Birleştirme adımı başarısız oldu.";
-    markStepFinished(db, synthStepId, "failed", finalOutput, message);
-    markRunFinished(db, runId, "failed", finalOutput, message);
-    await onEvent({ type: "step_error", runId, stepIndex: synthIndex, message });
-    await onEvent({ type: "run_done", runId, status: "failed", finalOutput, error: message });
-  }
 
-  return runId;
+    if (signal.aborted) {
+      return cancelRun("");
+    }
+
+    // 3. Yönetici uzman çıktılarını birleştirir
+    const synthIndex = specialists.length + 1;
+    const synthStepId = stepIds[synthIndex];
+    const combinedSpecialistText = specialistResults
+      .filter(Boolean)
+      .map((item) => `### ${item.name}\n${item.output}`)
+      .join("\n\n");
+    const synthPrompt = [
+      `Ana görev:\n${options.input}`,
+      `Uzmanlardan gelen sonuçlar:\n${combinedSpecialistText}`,
+      `Tüm uzman çıktılarını çelişkileri gidererek tek, tutarlı ve uygulanabilir bir final yanıtında birleştir.`,
+    ].join("\n\n---\n\n");
+
+    markStepRunning(db, synthStepId, synthPrompt);
+    await onEvent({
+      type: "step_start",
+      runId,
+      stepIndex: synthIndex,
+      stepName: planned[synthIndex].stepName,
+      targetLabel: planned[synthIndex].targetLabel,
+    });
+
+    let finalOutput = "";
+    try {
+      finalOutput = await executeStepTarget(
+        db,
+        manager,
+        synthPrompt,
+        options.workspaceDir,
+        signal,
+        options.fallbackModel,
+        async (text) => {
+          await onEvent({ type: "step_delta", runId, stepIndex: synthIndex, text });
+        },
+      );
+      if (signal.aborted) {
+        return cancelRun(finalOutput);
+      }
+      markStepFinished(db, synthStepId, "completed", finalOutput);
+      await onEvent({ type: "step_done", runId, stepIndex: synthIndex, output: finalOutput });
+      markRunFinished(db, runId, "completed", finalOutput, specialistError);
+      await onEvent({ type: "run_done", runId, status: "completed", finalOutput });
+    } catch (error) {
+      if (signal.aborted) {
+        return cancelRun(finalOutput);
+      }
+      const message = error instanceof Error ? error.message : "Birleştirme adımı başarısız oldu.";
+      markStepFinished(db, synthStepId, "failed", finalOutput, message);
+      markRunFinished(db, runId, "failed", finalOutput, message);
+      await onEvent({ type: "step_error", runId, stepIndex: synthIndex, message });
+      await onEvent({ type: "run_done", runId, status: "failed", finalOutput, error: message });
+    }
+
+    return runId;
+  } finally {
+    cleanup();
+  }
 }

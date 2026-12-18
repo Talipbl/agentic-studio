@@ -46,7 +46,13 @@ import {
   seedDefaultWorkflows,
   updateWorkflow,
 } from "./workflows.ts";
-import { runSequentialWorkflow, runTeamWorkflow } from "./workflow-runner.ts";
+import {
+  cancelWorkflowRun,
+  getWorkflowRun,
+  listWorkflowRuns,
+  runSequentialWorkflow,
+  runTeamWorkflow,
+} from "./workflow-runner.ts";
 
 const host = process.env.MAR_HOST ?? "127.0.0.1";
 const port = Number(process.env.MAR_PORT ?? "47821");
@@ -382,6 +388,20 @@ app.post("/workflows/:id/run", async (c) => {
       },
     );
   });
+});
+
+app.get("/workflow-runs", (c) => {
+  return c.json({ runs: listWorkflowRuns(db) });
+});
+
+app.get("/workflow-runs/:id", (c) => {
+  const detail = getWorkflowRun(db, c.req.param("id"));
+  return detail ? c.json(detail) : notFound(c, "Akış kaydı bulunamadı.");
+});
+
+app.post("/workflow-runs/:id/cancel", (c) => {
+  const ok = cancelWorkflowRun(db, c.req.param("id"));
+  return ok ? c.json({ ok: true }) : notFound(c, "Akış kaydı bulunamadı.");
 });
 
 app.get("/chats", (c) => {

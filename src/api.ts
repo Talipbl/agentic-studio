@@ -113,6 +113,94 @@ export type CompareEvent =
   | { type: "tool_error"; toolId: string; message: string; durationMs: number }
   | { type: "compare_done" };
 
+export type WorkflowMode = "sequential" | "team";
+export type StepTargetType = "agent" | "model" | "cli";
+
+export type WorkflowStep = {
+  id: string;
+  name: string;
+  instruction: string;
+  targetType: StepTargetType;
+  agentId: string | null;
+  providerId: string | null;
+  model: string | null;
+  cliToolId: string | null;
+  systemPrompt: string;
+};
+
+export type Workflow = {
+  id: string;
+  name: string;
+  description: string;
+  mode: WorkflowMode;
+  steps: WorkflowStep[];
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type WorkflowRunStatus = "running" | "completed" | "failed" | "cancelled";
+export type WorkflowStepRunStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
+
+export type WorkflowRunSummary = {
+  id: string;
+  workflowId: string | null;
+  workflowName: string;
+  mode: WorkflowMode;
+  input: string;
+  workspaceDir: string;
+  status: WorkflowRunStatus;
+  finalOutput: string;
+  error: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+};
+
+export type WorkflowRunStepView = {
+  id: string;
+  runId: string;
+  stepIndex: number;
+  stepName: string;
+  targetType: string;
+  targetLabel: string;
+  prompt: string;
+  output: string;
+  status: WorkflowStepRunStatus;
+  error: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+};
+
+export type WorkflowRunDetail = {
+  run: WorkflowRunSummary;
+  steps: WorkflowRunStepView[];
+};
+
+export type WorkflowRunEvent =
+  | {
+      type: "run_start";
+      runId: string;
+      workflowId: string;
+      workflowName: string;
+      mode: WorkflowMode;
+      steps: Array<{
+        stepIndex: number;
+        stepName: string;
+        targetType: string;
+        targetLabel: string;
+      }>;
+    }
+  | { type: "step_start"; runId: string; stepIndex: number; stepName: string; targetLabel: string }
+  | { type: "step_delta"; runId: string; stepIndex: number; text: string }
+  | { type: "step_done"; runId: string; stepIndex: number; output: string }
+  | { type: "step_error"; runId: string; stepIndex: number; message: string }
+  | {
+      type: "run_done";
+      runId: string;
+      status: WorkflowRunStatus;
+      finalOutput: string;
+      error?: string;
+    };
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${BACKEND_URL}${path}`, {
     ...init,
@@ -302,6 +390,95 @@ export async function runCliCompare(
       for (const line of block.split("\n")) {
         if (line.startsWith("data:")) {
           onEvent(JSON.parse(line.slice(5).trim()) as CompareEvent);
+        }
+      }
+      boundary = buffer.indexOf("\n\n");
+    }
+  }
+}
+
+export function fetchWorkflows(): Promise<{ workflows: Workflow[] }> {
+  return request("/workflows");
+}
+
+export function createWorkflow(input: {
+  name: string;
+  description: string;
+  mode: WorkflowMode;
+  steps: WorkflowStep[];
+}): Promise<{ workflow: Workflow }> {
+  return request("/workflows", { method: "POST", body: JSON.stringify(input) });
+}
+
+export function updateWorkflow(
+  id: string,
+  input: {
+    name: string;
+    description: string;
+    mode: WorkflowMode;
+    steps: WorkflowStep[];
+  },
+): Promise<{ workflow: Workflow }> {
+  return request(`/workflows/${id}`, { method: "PUT", body: JSON.stringify(input) });
+}
+
+export function deleteWorkflow(id: string): Promise<{ ok: boolean }> {
+  return request(`/workflows/${id}`, { method: "DELETE" });
+}
+
+export function fetchWorkflowRuns(): Promise<{ runs: WorkflowRunSummary[] }> {
+  return request("/workflow-runs");
+}
+
+export function fetchWorkflowRun(runId: string): Promise<WorkflowRunDetail> {
+  return request(`/workflow-runs/${runId}`);
+}
+
+export function cancelWorkflowRun(runId: string): Promise<{ ok: boolean }> {
+  return request(`/workflow-runs/${runId}/cancel`, { method: "POST" });
+}
+
+export async function runWorkflow(
+  workflowId: string,
+  payload: {
+    input: string;
+    workspaceDir?: string;
+    fallbackProviderId?: string | null;
+    fallbackModel?: string | null;
+  },
+  onEvent: (event: WorkflowRunEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await fetch(`${BACKEND_URL}/workflows/${workflowId}/run`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!response.ok || !response.body) {
+    const data = (await response.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(data?.error ?? `İş akışı başlatılamadı (${response.status}).`);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) {
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+
+    let boundary = buffer.indexOf("\n\n");
+    while (boundary !== -1) {
+      const block = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      for (const line of block.split("\n")) {
+        if (line.startsWith("data:")) {
+          onEvent(JSON.parse(line.slice(5).trim()) as WorkflowRunEvent);
         }
       }
       boundary = buffer.indexOf("\n\n");
