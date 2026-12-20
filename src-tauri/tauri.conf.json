@@ -15,8 +15,9 @@
         "title": "Çok Ajanlı Çalışma Alanı",
         "width": 1440,
         "height": 900,
-        "minWidth": 1100,
-        "minHeight": 720
+        "minWidth": 960,
+        "minHeight": 660,
+        "center": true
       }
     ],
     "security": {

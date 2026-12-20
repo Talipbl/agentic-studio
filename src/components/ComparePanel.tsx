@@ -24,7 +24,21 @@ export function ComparePanel({ tools, workspaceDir, onWorkspaceChange }: Props) 
   const [running, setRunning] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [panes, setPanes] = useState<Record<string, PaneState>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  async function copyOutput(toolId: string, text: string) {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(toolId);
+      window.setTimeout(() => {
+        setCopiedId((cur) => (cur === toolId ? null : cur));
+      }, 1500);
+    } catch {
+      // yoksay
+    }
+  }
 
   useEffect(() => {
     if (tools.length === 0) {
@@ -121,15 +135,27 @@ export function ComparePanel({ tools, workspaceDir, onWorkspaceChange }: Props) 
       <article className="compare-card">
         <header className="compare-card-head">
           <strong>{tool?.name ?? fallbackTitle}</strong>
-          <span className={`status-pill ${state.status === "done" ? "ready" : state.status === "error" ? "auth_required" : "missing"}`}>
-            {state.status === "idle"
-              ? "Bekliyor"
-              : state.status === "running"
-                ? "Çalışıyor…"
-                : state.status === "done"
-                  ? `Tamamlandı${state.durationMs ? ` · ${(state.durationMs / 1000).toFixed(1)}s` : ""}`
-                  : "Hata"}
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            {state.output && (
+              <button
+                type="button"
+                className="copy-mini-btn"
+                title="Çıktıyı kopyala"
+                onClick={() => void copyOutput(toolId, state.output)}
+              >
+                {copiedId === toolId ? "Kopyalandı ✓" : "Kopyala"}
+              </button>
+            )}
+            <span className={`status-pill ${state.status === "done" ? "ready" : state.status === "error" ? "auth_required" : "missing"}`}>
+              {state.status === "idle"
+                ? "Bekliyor"
+                : state.status === "running"
+                  ? "Çalışıyor…"
+                  : state.status === "done"
+                    ? `Tamamlandı${state.durationMs ? ` · ${(state.durationMs / 1000).toFixed(1)}s` : ""}`
+                    : "Hata"}
+            </span>
+          </div>
         </header>
         {state.error && <p className="error small">{state.error}</p>}
         <pre className="compare-output">{state.output || (state.status === "running" ? "…" : "Henüz çıktı yok.")}</pre>
@@ -184,7 +210,13 @@ export function ComparePanel({ tools, workspaceDir, onWorkspaceChange }: Props) 
           <textarea
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
-            placeholder="İki araca birden gönderilecek görevi yazın…"
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !running && prompt.trim()) {
+                e.preventDefault();
+                void startCompare(e as unknown as React.FormEvent);
+              }
+            }}
+            placeholder="İki araca birden gönderilecek görevi yazın… (Ctrl+Enter ile çalıştır)"
             rows={3}
             disabled={running}
           />

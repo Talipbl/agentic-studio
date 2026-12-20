@@ -33,6 +33,7 @@ import {
   type TaskEvaluation,
 } from "../api";
 import { WorkspacePicker } from "./WorkspacePicker";
+import { isTauriRuntime } from "../workspace";
 import "../agent-grid.css";
 
 type ChoiceOption = ModelChoice & { key: string; label: string };
@@ -126,11 +127,27 @@ type StudioTask = {
 };
 
 const STORAGE_KEY = "agentgrid_studio_tasks_v1";
-const NODE_W = 196;
-const NODE_H = 92;
+const NODE_W = 244;
+const NODE_H = 146;
 
 const PROJECT_COLORS = ["#3b82f6", "#10b981", "#f59e0b", "#ec4899", "#8b5cf6", "#06b6d4"];
 const AGENT_PALETTE_COLORS = ["#3b82f6", "#f59e0b", "#10b981", "#ec4899", "#8b5cf6", "#06b6d4"];
+const QUICK_PROMPTS = [
+  "Projeyi analiz et ve mimari özet çıkar",
+  "Mevcut kodda olası hataları bul ve test önerileri hazırla",
+  "Performans ve kullanıcı deneyimi iyileştirme planı oluştur",
+];
+
+type ToastItem = {
+  id: number;
+  type: "info" | "success" | "error";
+  text: string;
+};
+
+type StudioDialog =
+  | { kind: "rename-session"; taskId: string; value: string }
+  | { kind: "delete-session"; taskId: string; title: string }
+  | { kind: "delete-project"; projectId: string; name: string };
 
 function colorForAgent(agentId: string, index: number): string {
   if (agentId === "builtin-yonetici") return "#3b82f6";
@@ -168,6 +185,17 @@ function isChatTrigger(node: GridNode): boolean {
 
 function isManagerNode(node: GridNode): boolean {
   return node.role === "Otonom Yönlendirici" || node.role === "Planlayıcı" || node.name === "Yönetici Ajan";
+}
+
+function getNodePreview(node: GridNode): string {
+  const lastMsg = [...node.messages].reverse().find((m) => m.text && m.text.trim().length > 0);
+  if (lastMsg) {
+    return lastMsg.text.replace(/\s+/g, " ").trim();
+  }
+  if (node.systemPrompt?.trim()) {
+    return node.systemPrompt.replace(/\s+/g, " ").trim();
+  }
+  return "Henüz çıktı veya talimat yok.";
 }
 
 function createBlankTask(index: number, readyLabel: string): StudioTask {
@@ -225,7 +253,7 @@ function createBlankTask(index: number, readyLabel: string): StudioTask {
         role: "Otonom Yönlendirici",
         model: readyLabel,
         color: "#3b82f6",
-        x: 280,
+        x: 330,
         y: 110,
         status: "idle",
         duration: "—",
@@ -324,12 +352,17 @@ export function AgentGridStudio({
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [paletteOpen, setPaletteOpen] = useState(false);
 
-  // Resizable bottom drawer state
+  // Resizable bottom drawer & right chat panel state
   const [drawerHeight, setDrawerHeight] = useState(290);
   const [drawerCollapsed, setDrawerCollapsed] = useState(false);
   const [isResizing, setIsResizing] = useState(false);
   const lastExpandedHeightRef = useRef(290);
   const workspaceRef = useRef<HTMLDivElement | null>(null);
+
+  const [chatPanelWidth, setChatPanelWidth] = useState(390);
+  const [isResizingChat, setIsResizingChat] = useState(false);
+  const canvasScrollRef = useRef<HTMLDivElement | null>(null);
+  const [isPanningCanvas, setIsPanningCanvas] = useState(false);
 
   // Chat composer & presets & capabilities
   const [chatInput, setChatInput] = useState("");
@@ -359,11 +392,44 @@ export function AgentGridStudio({
 
   // Dedicated Görev Sohbeti panel, node linking, single-node run & projects
   const [showChatPanel, setShowChatPanel] = useState(true);
-  const chatInputRef = useRef<HTMLInputElement | null>(null);
+  const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const chatMessagesEndRef = useRef<HTMLDivElement | null>(null);
   const [linkingFromNodeId, setLinkingFromNodeId] = useState<string | null>(null);
   const [singleRunPrompt, setSingleRunPrompt] = useState("");
   const [singleRunningNodeId, setSingleRunningNodeId] = useState<string | null>(null);
   const singleAbortRef = useRef<AbortController | null>(null);
+
+  // UX enhancements: canvas zoom, toasts, in-app modals, shortcuts, copy state
+  const [canvasZoom, setCanvasZoom] = useState(1);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [dialog, setDialog] = useState<StudioDialog | null>(null);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const isDesktop = useMemo(() => isTauriRuntime(), []);
+
+  const pushToast = useCallback((type: ToastItem["type"], text: string) => {
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    setToasts((prev) => [...prev.slice(-3), { id, type, text }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, 3600);
+  }, []);
+
+  const copyText = useCallback(
+    async (key: string, text: string) => {
+      try {
+        await navigator.clipboard.writeText(text);
+        setCopiedKey(key);
+        pushToast("success", "Panoya kopyalandı.");
+        window.setTimeout(() => {
+          setCopiedKey((cur) => (cur === key ? null : cur));
+        }, 1600);
+      } catch {
+        pushToast("error", "Panoya kopyalanamadı.");
+      }
+    },
+    [pushToast],
+  );
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [creatingProject, setCreatingProject] = useState(false);
@@ -422,13 +488,78 @@ export function AgentGridStudio({
   }, [sessionMenu, nodeMenu]);
 
   useEffect(() => {
-    if (!linkingFromNodeId) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setLinkingFromNodeId(null);
+    if (!error) return;
+    pushToast("error", error);
+  }, [error, pushToast]);
+
+  useEffect(() => {
+    chatMessagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [activeTask?.id, activeTask?.chatMessages.length]);
+
+  useEffect(() => {
+    const el = chatInputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(140, Math.max(40, el.scrollHeight))}px`;
+  }, [chatInput, showChatPanel]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+
+      if (e.key === "Escape") {
+        if (dialog) {
+          setDialog(null);
+          return;
+        }
+        if (shortcutsOpen) {
+          setShortcutsOpen(false);
+          return;
+        }
+        if (decisionsModal) {
+          setDecisionsModal(null);
+          return;
+        }
+        if (linkingFromNodeId) {
+          setLinkingFromNodeId(null);
+          return;
+        }
+        if (sessionMenu || nodeMenu) {
+          setSessionMenu(null);
+          setNodeMenu(null);
+          return;
+        }
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === "b" && !isEditable) {
+          e.preventDefault();
+          setSidebarOpen((v) => !v);
+        } else if (lower === "j" && !isEditable) {
+          e.preventDefault();
+          toggleCollapseDrawer();
+        } else if (e.key === "\\" && !isEditable) {
+          e.preventDefault();
+          setShowChatPanel((v) => !v);
+        } else if (e.key === "/" || e.key === "?") {
+          e.preventDefault();
+          setShortcutsOpen((v) => !v);
+        } else if (lower === "n" && !isEditable) {
+          e.preventDefault();
+          handleCreateTask();
+        }
+      }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [linkingFromNodeId]);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [dialog, shortcutsOpen, decisionsModal, linkingFromNodeId, sessionMenu, nodeMenu]);
 
   const updateTask = useCallback((taskId: string, updater: (t: StudioTask) => StudioTask) => {
     setTasks((prev) => prev.map((t) => (t.id === taskId ? updater(t) : t)));
@@ -450,25 +581,32 @@ export function AgentGridStudio({
 
   function renameSession(taskId: string) {
     const current = tasks.find((t) => t.id === taskId);
-    if (!current) return;
-    const nextTitle = window.prompt("Oturum adı", current.title)?.trim();
     setSessionMenu(null);
-    if (!nextTitle) return;
-    updateTask(taskId, (t) => ({ ...t, title: nextTitle, updatedAt: nowShort() }));
+    if (!current) return;
+    setDialog({ kind: "rename-session", taskId, value: current.title });
+  }
+
+  function confirmRenameSession(taskId: string, nextTitle: string) {
+    const clean = nextTitle.trim();
+    setDialog(null);
+    if (!clean) return;
+    updateTask(taskId, (t) => ({ ...t, title: clean, updatedAt: nowShort() }));
+    pushToast("success", "Oturum adı güncellendi.");
   }
 
   function deleteSession(taskId: string) {
     const current = tasks.find((t) => t.id === taskId);
+    setSessionMenu(null);
     if (!current) return;
     if (current.status === "running") {
       setError("Çalışan oturum silinemez. Önce durdurun.");
-      setSessionMenu(null);
       return;
     }
-    if (!window.confirm(`"${current.title}" oturumu silinsin mi?`)) {
-      setSessionMenu(null);
-      return;
-    }
+    setDialog({ kind: "delete-session", taskId, title: current.title });
+  }
+
+  function confirmDeleteSession(taskId: string) {
+    setDialog(null);
     setTasks((prev) => {
       const next = prev.filter((t) => t.id !== taskId);
       if (next.length === 0) {
@@ -481,7 +619,7 @@ export function AgentGridStudio({
       }
       return next;
     });
-    setSessionMenu(null);
+    pushToast("info", "Oturum silindi.");
   }
 
   function buildGraphFromPlan(
@@ -531,7 +669,7 @@ export function AgentGridStudio({
           ? "Kullanıcı Müdahalesi"
           : (nextPlan.managerLabel ?? "Yetenek Router"),
       color: "#3b82f6",
-      x: 260,
+      x: 330,
       y: 110,
       status: "done",
       duration: "0.1s",
@@ -625,7 +763,7 @@ export function AgentGridStudio({
       const y =
         bucket.length === 1
           ? 110
-          : 36 + row * 124;
+          : 36 + row * 172;
       const baseRole =
         step.targetType === "cli" ? "Oturumlu CLI" : step.targetType === "agent" ? "Ajan" : "Model";
 
@@ -636,7 +774,7 @@ export function AgentGridStudio({
         role: step.isSubAgent ? `Alt Ajan · ${baseRole}` : baseRole,
         model: step.targetLabel,
         color: colors[idx % colors.length],
-        x: 500 + depth * 245,
+        x: 620 + depth * 290,
         y,
         status: "idle",
         duration: "—",
@@ -1624,16 +1762,20 @@ export function AgentGridStudio({
     }
   }
 
-  async function handleDeleteProject(projectId: string) {
+  function handleDeleteProject(projectId: string) {
     const proj = projects.find((p) => p.id === projectId);
-    if (!proj || !window.confirm(`"${proj.name}" projesi silinsin mi? (Altındaki sohbetler projesiz olarak korunur.)`)) {
-      return;
-    }
+    if (!proj) return;
+    setDialog({ kind: "delete-project", projectId, name: proj.name });
+  }
+
+  async function confirmDeleteProject(projectId: string) {
+    setDialog(null);
     await deleteProject(projectId).catch(() => undefined);
     setProjects((prev) => prev.filter((p) => p.id !== projectId));
     setTasks((prev) =>
       prev.map((t) => (t.projectId === projectId ? { ...t, projectId: null } : t)),
     );
+    pushToast("info", "Proje silindi. Bağlı sohbetler korundu.");
   }
 
   function assignTaskToProject(taskId: string, projectId: string | null) {
@@ -1783,6 +1925,113 @@ export function AgentGridStudio({
     }
   }
 
+  function handleChatResizePointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    e.preventDefault();
+    setIsResizingChat(true);
+
+    const onMove = (ev: PointerEvent) => {
+      const maxW = Math.min(680, Math.floor(window.innerWidth * 0.55));
+      const nextW = Math.min(maxW, Math.max(280, Math.round(window.innerWidth - ev.clientX)));
+      setChatPanelWidth(nextW);
+    };
+
+    const onUp = () => {
+      setIsResizingChat(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function handleCanvasPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.button !== 0 && e.button !== 1) return;
+    const target = e.target as HTMLElement | null;
+    if (e.button === 0 && target?.closest(".node-card, button, input, select, textarea, .canvas-controls, .canvas-link-banner")) {
+      return;
+    }
+    const scroller = canvasScrollRef.current;
+    if (!scroller) return;
+    e.preventDefault();
+    setIsPanningCanvas(true);
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startLeft = scroller.scrollLeft;
+    const startTop = scroller.scrollTop;
+
+    const onMove = (ev: PointerEvent) => {
+      scroller.scrollLeft = startLeft - (ev.clientX - startX);
+      scroller.scrollTop = startTop - (ev.clientY - startY);
+    };
+
+    const onUp = () => {
+      setIsPanningCanvas(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function adjustZoom(delta: number) {
+    setCanvasZoom((z) => Math.min(1.4, Math.max(0.6, Math.round((z + delta) * 100) / 100)));
+  }
+
+  function handleCanvasWheel(e: React.WheelEvent<HTMLDivElement>) {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    adjustZoom(e.deltaY < 0 ? 0.1 : -0.1);
+  }
+
+  function autoLayoutNodes() {
+    if (!activeTask || activeTask.nodes.length === 0) return;
+    const nodes = activeTask.nodes;
+    const edges = activeTask.edges;
+    const incoming = new Map<string, string[]>();
+    nodes.forEach((n) => incoming.set(n.id, []));
+    edges.forEach((e) => {
+      if (incoming.has(e.to)) incoming.get(e.to)!.push(e.from);
+    });
+
+    const depthMemo = new Map<string, number>();
+    const getDepth = (id: string, visiting = new Set<string>()): number => {
+      if (depthMemo.has(id)) return depthMemo.get(id)!;
+      if (visiting.has(id)) return 0;
+      visiting.add(id);
+      const parents = incoming.get(id) ?? [];
+      const d =
+        parents.length === 0
+          ? 0
+          : Math.max(...parents.map((p) => getDepth(p, visiting))) + 1;
+      depthMemo.set(id, d);
+      return d;
+    };
+
+    const buckets = new Map<number, string[]>();
+    nodes.forEach((n) => {
+      const d = getDepth(n.id);
+      const list = buckets.get(d) ?? [];
+      list.push(n.id);
+      buckets.set(d, list);
+    });
+
+    updateTask(activeTask.id, (t) => ({
+      ...t,
+      nodes: t.nodes.map((n) => {
+        const d = depthMemo.get(n.id) ?? 0;
+        const bucket = buckets.get(d) ?? [n.id];
+        const row = bucket.indexOf(n.id);
+        const y = bucket.length === 1 ? 110 : 36 + row * 172;
+        const x = 36 + d * 290;
+        return { ...n, x, y };
+      }),
+    }));
+    setCanvasZoom(1);
+    pushToast("info", "Tuval düğümleri otomatik hizalandı.");
+  }
+
   // Node drag on 10px snap grid (and click-to-connect in linking mode)
   function startNodeDrag(e: React.PointerEvent, nodeId: string) {
     if (e.button !== 0 || !activeTask) return;
@@ -1798,11 +2047,12 @@ export function AgentGridStudio({
     const startY = e.clientY;
     const origX = node.x;
     const origY = node.y;
+    const zoom = canvasZoom || 1;
     let moved = false;
 
     const onMove = (ev: PointerEvent) => {
-      const dx = ev.clientX - startX;
-      const dy = ev.clientY - startY;
+      const dx = (ev.clientX - startX) / zoom;
+      const dy = (ev.clientY - startY) / zoom;
       if (Math.abs(dx) > 4 || Math.abs(dy) > 4) moved = true;
       const nx = Math.max(12, Math.round((origX + dx) / 10) * 10);
       const ny = Math.max(12, Math.round((origY + dy) / 10) * 10);
@@ -1906,8 +2156,20 @@ export function AgentGridStudio({
       ),
   );
 
+  const canvasDimensions = useMemo(() => {
+    const nodes = activeTask?.nodes ?? [];
+    const maxX = nodes.reduce((acc, n) => Math.max(acc, n.x + NODE_W), 1100);
+    const maxY = nodes.reduce((acc, n) => Math.max(acc, n.y + NODE_H), 600);
+    return {
+      width: Math.max(1600, maxX + 420),
+      height: Math.max(920, maxY + 320),
+    };
+  }, [activeTask?.nodes]);
+
   return (
-    <div className={isResizing ? "studio-root is-resizing" : "studio-root"}>
+    <div
+      className={`studio-root${isResizing ? " is-resizing" : ""}${isResizingChat ? " is-resizing-x" : ""}`}
+    >
       {/* TOP GLOBAL BAR */}
       <header className="studio-topbar">
         <div className="topbar-left">
@@ -2013,6 +2275,14 @@ export function AgentGridStudio({
                   ▶ Akışı Çalıştır
                 </button>
               )}
+              <button
+                type="button"
+                className="icon-btn"
+                title="Klavye Kısayolları (Ctrl+/)"
+                onClick={() => setShortcutsOpen(true)}
+              >
+                ?
+              </button>
             </>
           )}
         </div>
@@ -2031,12 +2301,24 @@ export function AgentGridStudio({
               >
                 + Yeni Görev / Sohbet
               </button>
-              <input
-                className="task-search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Görev veya sohbet ara..."
-              />
+              <div className="task-search-wrap">
+                <input
+                  className="task-search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Görev veya sohbet ara..."
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    className="task-search-clear"
+                    title="Aramayı temizle"
+                    onClick={() => setSearchQuery("")}
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="project-bar">
@@ -2278,8 +2560,13 @@ export function AgentGridStudio({
             </div>
 
             <div className="sidebar-footer">
-              <span>
-                {tasks.length} görev ({activeCount} aktif)
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <span>
+                  {tasks.length} görev ({activeCount} aktif)
+                </span>
+                <span className="runtime-pill" title={isDesktop ? "Tauri Masaüstü Uygulaması" : "Web Tarayıcı Arayüzü"}>
+                  {isDesktop ? "Masaüstü" : "Web"}
+                </span>
               </span>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                 <span className={`status-dot ${backendHealthy ? "done" : "error"}`} />
@@ -2445,8 +2732,21 @@ export function AgentGridStudio({
                 </div>
               )}
 
-              <div className="dot-grid-scroll">
-                <div className="grid-canvas-inner">
+              <div
+                ref={canvasScrollRef}
+                className={isPanningCanvas ? "dot-grid-scroll is-panning" : "dot-grid-scroll"}
+                onWheel={handleCanvasWheel}
+                onPointerDown={handleCanvasPointerDown}
+              >
+                <div
+                  className="grid-canvas-inner"
+                  style={{
+                    width: canvasDimensions.width,
+                    height: canvasDimensions.height,
+                    transform: `scale(${canvasZoom})`,
+                    transformOrigin: "0 0",
+                  }}
+                >
                   <svg className="edges-svg">
                     {(activeTask?.edges ?? []).map((edge, idx) => {
                       const src = activeTask?.nodes.find((n) => n.id === edge.from);
@@ -2485,7 +2785,6 @@ export function AgentGridStudio({
 
                   {(activeTask?.nodes ?? []).map((node) => {
                     const isSelected = activeTask?.selectedNodeId === node.id;
-                    const isOpen = activeTask?.openTabs.includes(node.id);
                     const isLinkSource = linkingFromNodeId === node.id;
                     const isLinkTarget = Boolean(linkingFromNodeId && linkingFromNodeId !== node.id);
                     return (
@@ -2513,7 +2812,7 @@ export function AgentGridStudio({
                         <div className="node-head">
                           <div className="node-title-wrap">
                             <span className="node-color-dot" style={{ background: node.color }} />
-                            <span className="node-name">{node.name}</span>
+                            <span className="node-name" title={node.name}>{node.name}</span>
                           </div>
                           <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                             {!isChatTrigger(node) && (
@@ -2546,23 +2845,36 @@ export function AgentGridStudio({
                                   ■
                                 </button>
                               )}
-                            <span
-                              className={`status-dot ${node.status}`}
-                              title={statusLabel(node.status)}
-                            />
                           </div>
                         </div>
                         <div className="node-mid">
-                          <span>{node.role}</span>
-                          <span className="node-duration">{node.duration}</span>
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {node.role}
+                          </span>
+                          <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                            <span className="node-status-chip">
+                              <span className={`status-dot ${node.status}`} />
+                              <span>{statusLabel(node.status)}</span>
+                            </span>
+                            {node.duration !== "—" && (
+                              <span className="node-duration">{node.duration}</span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="node-preview" title={getNodePreview(node)}>
+                          {getNodePreview(node)}
                         </div>
                         <div className="node-foot">
                           <span className="node-model" title={node.model}>
                             {node.model}
                           </span>
-                          <span className={isOpen || isChatTrigger(node) ? "node-open-hint open" : "node-open-hint"}>
-                            {isChatTrigger(node) ? "Sohbet →" : isOpen ? "Açık" : "Sekme →"}
-                          </span>
+                          {isChatTrigger(node) ? (
+                            <span className="node-open-hint open">Sohbet →</span>
+                          ) : (
+                            <span className="node-counts">
+                              {node.messages.length} mesaj · {node.steps.length} adım
+                            </span>
+                          )}
                         </div>
                       </div>
                     );
@@ -2573,9 +2885,45 @@ export function AgentGridStudio({
                   <strong style={{ color: "#e6edf3" }}>{activeTask?.title}</strong>
                   <span style={{ opacity: 0.4 }}>|</span>
                   <span>
-                    {error ? `Hata: ${error}` : "Alt paneli kenarından sürükleyerek boyutlandırın"}
+                    {error ? `Hata: ${error}` : "Boş alanı sürükleyerek kaydırın · Ctrl+Tekerlek: yakınlaştır"}
                   </span>
                 </div>
+              </div>
+
+              <div className="canvas-controls" aria-label="Tuval kontrolleri">
+                <button
+                  type="button"
+                  className="canvas-ctrl-btn"
+                  title="Uzaklaştır"
+                  onClick={() => adjustZoom(-0.1)}
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  className="canvas-ctrl-btn"
+                  title="Yakınlaştırmayı sıfırla (%100)"
+                  onClick={() => setCanvasZoom(1)}
+                >
+                  {Math.round(canvasZoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  className="canvas-ctrl-btn"
+                  title="Yakınlaştır"
+                  onClick={() => adjustZoom(0.1)}
+                >
+                  +
+                </button>
+                <span className="canvas-ctrl-sep" />
+                <button
+                  type="button"
+                  className="canvas-ctrl-btn"
+                  title="Düğümleri düzenli olarak hizala"
+                  onClick={autoLayoutNodes}
+                >
+                  ⊞ Hizala
+                </button>
               </div>
             </div>
 
@@ -2710,12 +3058,12 @@ export function AgentGridStudio({
                             }
                           >
                             {sub === "messages"
-                              ? `Mesajlar (${activeNode.messages.length})`
+                              ? `Konuşma (${activeNode.messages.length})`
                               : sub === "details"
-                                ? "Detay"
+                                ? "Ayarlar"
                                 : sub === "steps"
-                                  ? `İşlemler (${activeNode.steps.length})`
-                                  : "JSON"}
+                                  ? `Adımlar (${activeNode.steps.length})`
+                                  : "Ham Veri"}
                           </button>
                         ))}
                       </div>
@@ -2759,44 +3107,44 @@ export function AgentGridStudio({
                     <div className="inspector-body">
                       {activeTask.detailSubTab === "details" ? (
                         <div className="agent-details">
-                          <div className="step-row-card" style={{ flexDirection: "column", gap: 8 }}>
-                            <span className="small muted" style={{ fontWeight: 600 }}>
-                              Ajan ayarları
-                            </span>
-                            <label className="small">
-                              Ad
-                              <input
-                                value={activeNode.name}
-                                disabled={Boolean(runningTaskId)}
-                                onChange={(e) =>
-                                  updateTask(activeTask.id, (t) => ({
-                                    ...t,
-                                    nodes: t.nodes.map((n) =>
-                                      n.id === activeNode.id ? { ...n, name: e.target.value } : n,
-                                    ),
-                                  }))
-                                }
-                              />
-                            </label>
-                            <label className="small">
-                              Rol
-                              <input
-                                value={activeNode.role}
-                                disabled={Boolean(runningTaskId)}
-                                onChange={(e) =>
-                                  updateTask(activeTask.id, (t) => ({
-                                    ...t,
-                                    nodes: t.nodes.map((n) =>
-                                      n.id === activeNode.id ? { ...n, role: e.target.value } : n,
-                                    ),
-                                  }))
-                                }
-                              />
-                            </label>
+                          <div className="agent-section-card">
+                            <span className="agent-section-title">Temel Bilgiler</span>
+                            <div className="agent-details-grid">
+                              <label className="small">
+                                Ad
+                                <input
+                                  value={activeNode.name}
+                                  disabled={Boolean(runningTaskId)}
+                                  onChange={(e) =>
+                                    updateTask(activeTask.id, (t) => ({
+                                      ...t,
+                                      nodes: t.nodes.map((n) =>
+                                        n.id === activeNode.id ? { ...n, name: e.target.value } : n,
+                                      ),
+                                    }))
+                                  }
+                                />
+                              </label>
+                              <label className="small">
+                                Rol
+                                <input
+                                  value={activeNode.role}
+                                  disabled={Boolean(runningTaskId)}
+                                  onChange={(e) =>
+                                    updateTask(activeTask.id, (t) => ({
+                                      ...t,
+                                      nodes: t.nodes.map((n) =>
+                                        n.id === activeNode.id ? { ...n, role: e.target.value } : n,
+                                      ),
+                                    }))
+                                  }
+                                />
+                              </label>
+                            </div>
                             <label className="small">
                               Sistem talimatı
                               <textarea
-                                rows={4}
+                                rows={3}
                                 value={activeNode.systemPrompt}
                                 disabled={Boolean(runningTaskId)}
                                 onChange={(e) =>
@@ -2812,12 +3160,10 @@ export function AgentGridStudio({
                           </div>
 
                           {isManagerNode(activeNode) && (
-                            <div className="step-row-card" style={{ flexDirection: "column", gap: 8 }}>
-                              <span className="small muted" style={{ fontWeight: 600 }}>
-                                Yönetici ajan modeli
-                              </span>
+                            <div className="agent-section-card">
+                              <span className="agent-section-title">Yönetici Modeli</span>
                               <p className="small muted">
-                                Kullanıcı buradan güncelleyebilir. Sonraki plan bu modele göre üretilir.
+                                Sonraki planlama adımları seçtiğiniz modele göre yürütülür.
                               </p>
                               <select
                                 className="studio-select"
@@ -2851,10 +3197,9 @@ export function AgentGridStudio({
                           )}
 
                           {activeStep && activeNode.stepIndex !== undefined && (
-                            <div className="override-box">
-                              <span className="small muted">
-                                <strong>Model ve hedef:</strong>
-                              </span>
+                            <div className="agent-section-card">
+                              <span className="agent-section-title">Model ve Hedef</span>
+                              <div className="override-box">
                               <select
                                 className="studio-select"
                                 value={activeStep.targetType}
@@ -3040,14 +3385,13 @@ export function AgentGridStudio({
                                   ))}
                                 </select>
                               )}
+                              </div>
                             </div>
                           )}
 
                           {!isManagerNode(activeNode) && activeNode.stepIndex === undefined && (
-                            <div className="step-row-card" style={{ flexDirection: "column", gap: 8 }}>
-                              <span className="small muted" style={{ fontWeight: 600 }}>
-                                Model
-                              </span>
+                            <div className="agent-section-card">
+                              <span className="agent-section-title">Model</span>
                               <select
                                 className="studio-select"
                                 value={
@@ -3100,15 +3444,27 @@ export function AgentGridStudio({
                                 <span>
                                   <strong>{m.from}</strong> → <strong>{m.to}</strong>
                                 </span>
-                                <span className="muted">
-                                  {m.type === "thought"
-                                    ? "İç Düşünce"
-                                    : m.type === "handoff"
-                                      ? "Ajan Devri"
-                                      : m.type === "input"
-                                        ? "Gelen"
-                                        : "Çıktı"}{" "}
-                                  · {m.time}
+                                <span className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                  <span>
+                                    {m.type === "thought"
+                                      ? "İç Düşünce"
+                                      : m.type === "handoff"
+                                        ? "Ajan Devri"
+                                        : m.type === "input"
+                                          ? "Gelen"
+                                          : "Çıktı"}{" "}
+                                    · {m.time}
+                                  </span>
+                                  {m.text && (
+                                    <button
+                                      type="button"
+                                      className="copy-mini-btn"
+                                      title="Metni kopyala"
+                                      onClick={() => void copyText(`node-msg-${activeNode.id}-${idx}`, m.text)}
+                                    >
+                                      {copiedKey === `node-msg-${activeNode.id}-${idx}` ? "✓" : "Kopyala"}
+                                    </button>
+                                  )}
                                 </span>
                               </div>
                               <p className="msg-text">{m.text || "…"}</p>
@@ -3174,9 +3530,24 @@ export function AgentGridStudio({
                           </div>
                         )
                       ) : (
-                        <pre className="json-box">
-                          {JSON.stringify(activeNode.jsonOutput, null, 2)}
-                        </pre>
+                        <div className="json-box-wrap">
+                          <button
+                            type="button"
+                            className="copy-mini-btn json-copy-btn"
+                            title="JSON kopyala"
+                            onClick={() =>
+                              void copyText(
+                                `json-${activeNode.id}`,
+                                JSON.stringify(activeNode.jsonOutput, null, 2),
+                              )
+                            }
+                          >
+                            {copiedKey === `json-${activeNode.id}` ? "Kopyalandı ✓" : "Kopyala"}
+                          </button>
+                          <pre className="json-box">
+                            {JSON.stringify(activeNode.jsonOutput, null, 2)}
+                          </pre>
+                        </div>
                       )}
                     </div>
                   </>
@@ -3189,9 +3560,18 @@ export function AgentGridStudio({
             </section>
           </div>
 
-          {/* DEDICATED RIGHT-HAND GÖREV SOHBETİ PANEL */}
+          {/* DEDICATED RESIZABLE RIGHT-HAND GÖREV SOHBETİ PANEL */}
           {showChatPanel && activeTask && (
-            <aside className="task-chat-panel">
+            <>
+              <div
+                className={isResizingChat ? "chat-resize-handle resizing" : "chat-resize-handle"}
+                title="Sohbet paneli genişliğini ayarlamak için sürükleyin (çift tıkla: varsayılan)"
+                onPointerDown={handleChatResizePointerDown}
+                onDoubleClick={() => setChatPanelWidth(390)}
+              >
+                <div className="chat-resize-pill" />
+              </div>
+              <aside className="task-chat-panel" style={{ width: chatPanelWidth }}>
               <div className="task-chat-panel-head">
                 <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                   <strong className="small">💬 Görev Sohbeti</strong>
@@ -3224,12 +3604,45 @@ export function AgentGridStudio({
                     <div className={`chat-bubble ${m.role}`}>
                       <div className="chat-bubble-meta">
                         <strong>{m.sender}</strong>
-                        <span>{m.time}</span>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <span>{m.time}</span>
+                          {m.text && (
+                            <button
+                              type="button"
+                              className="copy-mini-btn"
+                              title="Mesajı kopyala"
+                              onClick={() => void copyText(`chat-${activeTask.id}-${idx}`, m.text)}
+                            >
+                              {copiedKey === `chat-${activeTask.id}-${idx}` ? "✓" : "Kopyala"}
+                            </button>
+                          )}
+                        </span>
                       </div>
                       <div style={{ whiteSpace: "pre-wrap" }}>{m.text}</div>
                     </div>
                   </div>
                 ))}
+
+                {activeTask.chatMessages.length <= 1 && !activeTask.plan && !runningTaskId && (
+                  <div className="quick-prompts">
+                    <span className="quick-prompts-label">Hızlı başlangıç önerileri</span>
+                    {QUICK_PROMPTS.map((suggestion) => (
+                      <button
+                        key={suggestion}
+                        type="button"
+                        className="quick-prompt-chip"
+                        onClick={() => {
+                          setChatInput(suggestion);
+                          window.setTimeout(() => chatInputRef.current?.focus(), 20);
+                        }}
+                      >
+                        ✦ {suggestion}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div ref={chatMessagesEndRef} />
               </div>
 
               <form
@@ -3239,11 +3652,20 @@ export function AgentGridStudio({
                   void runActiveTask();
                 }}
               >
-                <input
+                <textarea
                   ref={chatInputRef}
-                  className="chat-composer-input"
+                  rows={1}
+                  className="chat-composer-textarea"
                   value={chatInput}
                   onChange={(e) => setChatInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      if (chatInput.trim() || activeTask.plan) {
+                        void runActiveTask();
+                      }
+                    }
+                  }}
                   placeholder={
                     runningTaskId === activeTask.id
                       ? "Çalışan akışa müdahale / yeni yönlendirme yazın..."
@@ -3261,6 +3683,7 @@ export function AgentGridStudio({
                   />
                 </div>
                 <div className="task-chat-panel-composer-row" style={{ justifyContent: "flex-end" }}>
+                  <span className="composer-hint">Enter: gönder · Shift+Enter: satır</span>
                   <button
                     type="button"
                     className="studio-btn"
@@ -3291,6 +3714,7 @@ export function AgentGridStudio({
                 </div>
               </form>
             </aside>
+            </>
           )}
           </div>
         )}
@@ -3508,6 +3932,204 @@ export function AgentGridStudio({
               )}
             </div>
           </div>
+        </div>
+      )}
+
+      {dialog && (
+        <div
+          className="studio-modal-backdrop"
+          onClick={() => setDialog(null)}
+        >
+          <div
+            className="studio-modal-card"
+            role="dialog"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {dialog.kind === "rename-session" && (
+              <form
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  confirmRenameSession(dialog.taskId, dialog.value);
+                }}
+              >
+                <div className="studio-modal-head">
+                  <strong style={{ fontSize: 15 }}>Oturumu Yeniden Adlandır</strong>
+                  <button type="button" className="icon-btn" onClick={() => setDialog(null)}>
+                    ×
+                  </button>
+                </div>
+                <input
+                  autoFocus
+                  className="chat-composer-input"
+                  value={dialog.value}
+                  onChange={(e) =>
+                    setDialog((cur) =>
+                      cur && cur.kind === "rename-session"
+                        ? { ...cur, value: e.target.value }
+                        : cur,
+                    )
+                  }
+                  placeholder="Yeni oturum adı..."
+                />
+                <div className="studio-modal-actions">
+                  <button type="button" className="studio-btn" onClick={() => setDialog(null)}>
+                    İptal
+                  </button>
+                  <button
+                    type="submit"
+                    className="studio-btn primary"
+                    disabled={!dialog.value.trim()}
+                  >
+                    Kaydet
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {dialog.kind === "delete-session" && (
+              <>
+                <div className="studio-modal-head">
+                  <strong style={{ fontSize: 15 }}>Oturumu Sil</strong>
+                  <button type="button" className="icon-btn" onClick={() => setDialog(null)}>
+                    ×
+                  </button>
+                </div>
+                <p className="small muted">
+                  &ldquo;{dialog.title}&rdquo; oturumu kalıcı olarak silinsin mi?
+                </p>
+                <div className="studio-modal-actions">
+                  <button type="button" className="studio-btn" onClick={() => setDialog(null)}>
+                    İptal
+                  </button>
+                  <button
+                    type="button"
+                    className="studio-btn danger-btn"
+                    autoFocus
+                    onClick={() => confirmDeleteSession(dialog.taskId)}
+                  >
+                    Oturumu Sil
+                  </button>
+                </div>
+              </>
+            )}
+
+            {dialog.kind === "delete-project" && (
+              <>
+                <div className="studio-modal-head">
+                  <strong style={{ fontSize: 15 }}>Projeyi Sil</strong>
+                  <button type="button" className="icon-btn" onClick={() => setDialog(null)}>
+                    ×
+                  </button>
+                </div>
+                <p className="small muted">
+                  &ldquo;{dialog.name}&rdquo; projesi silinsin mi? Altındaki sohbetler projesiz olarak korunur.
+                </p>
+                <div className="studio-modal-actions">
+                  <button type="button" className="studio-btn" onClick={() => setDialog(null)}>
+                    İptal
+                  </button>
+                  <button
+                    type="button"
+                    className="studio-btn danger-btn"
+                    autoFocus
+                    onClick={() => void confirmDeleteProject(dialog.projectId)}
+                  >
+                    Projeyi Sil
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {shortcutsOpen && (
+        <div
+          className="studio-modal-backdrop"
+          onClick={() => setShortcutsOpen(false)}
+        >
+          <div
+            className="studio-modal-card"
+            role="dialog"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="studio-modal-head">
+              <strong style={{ fontSize: 15 }}>Klavye Kısayolları</strong>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setShortcutsOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="shortcut-list">
+              <div className="shortcut-row">
+                <span>Yeni görev / sohbet oluştur</span>
+                <kbd className="shortcut-kbd">Ctrl + N</kbd>
+              </div>
+              <div className="shortcut-row">
+                <span>Sol görev panelini aç / kapat</span>
+                <kbd className="shortcut-kbd">Ctrl + B</kbd>
+              </div>
+              <div className="shortcut-row">
+                <span>Alt ajan inceleyiciyi daralt / genişlet</span>
+                <kbd className="shortcut-kbd">Ctrl + J</kbd>
+              </div>
+              <div className="shortcut-row">
+                <span>Görev Sohbeti panelini aç / kapat</span>
+                <kbd className="shortcut-kbd">Ctrl + \</kbd>
+              </div>
+              <div className="shortcut-row">
+                <span>Tuvali yakınlaştır / uzaklaştır</span>
+                <kbd className="shortcut-kbd">Ctrl + Tekerlek</kbd>
+              </div>
+              <div className="shortcut-row">
+                <span>Sohbette yeni satır / gönder</span>
+                <kbd className="shortcut-kbd">Shift + Enter / Enter</kbd>
+              </div>
+              <div className="shortcut-row">
+                <span>Kısayollar penceresini aç / kapat</span>
+                <kbd className="shortcut-kbd">Ctrl + /</kbd>
+              </div>
+              <div className="shortcut-row">
+                <span>Pencereleri veya bağlantı modunu kapat</span>
+                <kbd className="shortcut-kbd">Esc</kbd>
+              </div>
+            </div>
+            <div className="studio-modal-actions">
+              <button
+                type="button"
+                className="studio-btn primary"
+                onClick={() => setShortcutsOpen(false)}
+              >
+                Tamam
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {toasts.length > 0 && (
+        <div className="toast-stack" aria-live="polite">
+          {toasts.map((toast) => (
+            <div key={toast.id} className={`toast-item ${toast.type}`}>
+              <span>{toast.text}</span>
+              <button
+                type="button"
+                className="tab-close"
+                aria-label="Bildirimi kapat"
+                onClick={() =>
+                  setToasts((prev) => prev.filter((item) => item.id !== toast.id))
+                }
+              >
+                ×
+              </button>
+            </div>
+          ))}
         </div>
       )}
     </div>

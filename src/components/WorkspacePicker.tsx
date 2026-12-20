@@ -35,7 +35,7 @@ export function WorkspacePicker({ value, disabled, compact, onChange }: Props) {
         disabled={disabled || picking}
         onClick={() => void browse()}
       >
-        {picking ? "Seçiliyor…" : "Klasör seç"}
+        {picking ? "Seçiliyor…" : "📁 Klasör seç"}
       </button>
       <span className="workspace-picker-path" title={value || "Klasör seçilmedi"}>
         {value || "Klasör seçilmedi"}
