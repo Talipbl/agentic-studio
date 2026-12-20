@@ -76,6 +76,27 @@ a {
   color: #f0b4b4;
 }
 
+.workspace-picker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.workspace-picker-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.workspace-picker-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #8796ab;
+  font-size: 0.86rem;
+}
+
 .banner {
   margin: 0 20px 8px;
   padding: 10px 12px;

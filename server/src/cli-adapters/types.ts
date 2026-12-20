@@ -1,5 +1,11 @@
 export type CliToolStatusState = "missing" | "auth_required" | "ready";
 
+export type CliToolModelRecord = {
+  model: string;
+  enabled: boolean;
+  syncedAt: string;
+};
+
 export type CliToolStatus = {
   id: string;
   name: string;
@@ -13,6 +19,7 @@ export type CliToolStatus = {
   loginHint: string;
   binaryPath: string | null;
   models?: string[];
+  allModels?: CliToolModelRecord[];
 };
 
 export type CliRunMode = "agent" | "plan" | "ask";

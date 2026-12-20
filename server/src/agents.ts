@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "./db.ts";
+import { getAdapter, parseCliProviderId } from "./cli-adapters/registry.ts";
 import { HttpError } from "./providers.ts";
 
 export const TOOL_NAMES = ["read_file", "write_file", "search_dir", "run_terminal"] as const;
@@ -135,9 +136,16 @@ function validateInput(db: AppDatabase, input: AgentInput) {
   const providerId =
     typeof input.providerId === "string" && input.providerId.trim() ? input.providerId.trim() : null;
   if (providerId) {
-    const exists = db.prepare("SELECT 1 FROM providers WHERE id = ?").get(providerId);
-    if (!exists) {
-      throw new HttpError(400, "Seçilen sağlayıcı bulunamadı.");
+    const cliToolId = parseCliProviderId(providerId);
+    if (cliToolId) {
+      if (!getAdapter(cliToolId)) {
+        throw new HttpError(400, "Seçilen oturumlu araç bulunamadı.");
+      }
+    } else {
+      const exists = db.prepare("SELECT 1 FROM providers WHERE id = ?").get(providerId);
+      if (!exists) {
+        throw new HttpError(400, "Seçilen sağlayıcı bulunamadı.");
+      }
     }
   }
 
@@ -203,6 +211,8 @@ export function deleteAgent(db: AppDatabase, id: string): boolean {
   return Number(result.changes) > 0;
 }
 
+export const MANAGER_AGENT_ID = "builtin-yonetici";
+
 const DEFAULT_AGENTS: Array<{
   id: string;
   name: string;
@@ -211,12 +221,44 @@ const DEFAULT_AGENTS: Array<{
   tools: ToolName[];
 }> = [
   {
+    id: MANAGER_AGENT_ID,
+    name: "Yönetici Ajan",
+    role: "Otonom Yönlendirici",
+    systemPrompt:
+      "Sen çok-ajanlı çalışma alanının yönetici ajanısın. Görevleri analiz eder, uygun kanal/ajan/modelleri seçer, gerektiğinde paralel alt ajanlar ve uzlaştırma adımları planlar, kullanıcı müdahalelerini değerlendirir ve proje kararlarına uyumu gözetirsin.",
+    tools: ["read_file", "search_dir"],
+  },
+  {
     id: "builtin-kodcu",
     name: "Kodcu",
     role: "Yazılım geliştirici",
     systemPrompt:
       "Sen yerel proje klasörü üzerinde çalışan bir yazılım geliştirme ajanısın. Değişiklik önermeden önce ilgili dosyaları oku, arama yap ve kısa, net, doğru yanıtlar ver.",
     tools: ["read_file", "write_file", "search_dir", "run_terminal"],
+  },
+  {
+    id: "builtin-testci",
+    name: "Testçi",
+    role: "Test ve doğrulama",
+    systemPrompt:
+      "Sen bir kalite güvence ve test ajanısın. Bağlı kodlayıcı veya üst ajanların ürettiği değişiklikleri incele, uç durumları ve hata senaryolarını tespit et; başarısız kontroller için net ve uygulanabilir düzeltme maddeleri raporla.",
+    tools: ["read_file", "search_dir", "run_terminal"],
+  },
+  {
+    id: "builtin-denetci",
+    name: "Denetçi",
+    role: "Güvenlik ve kod inceleme",
+    systemPrompt:
+      "Sen bir kod ve güvenlik inceleme ajanısın. Mantık hataları, tip güvenliği, veri tutarlılığı ve güvenlik risklerini dosya/satır referanslarıyla raporla.",
+    tools: ["read_file", "search_dir"],
+  },
+  {
+    id: "builtin-planlayici",
+    name: "Planlayıcı",
+    role: "Mimari ve görev ayrıştırma",
+    systemPrompt:
+      "Sen bir mimari planlama ajanısın. Karmaşık istekleri bağımlılıklarıyla birlikte net, uygulanabilir alt adımlara böl ve riskleri belirt.",
+    tools: ["read_file", "search_dir"],
   },
   {
     id: "builtin-arastirmaci",
@@ -238,7 +280,7 @@ const DEFAULT_AGENTS: Array<{
 
 export function seedDefaultAgents(db: AppDatabase): void {
   const seeded = db
-    .prepare("SELECT value FROM settings WHERE key = 'default_agents_seeded'")
+    .prepare("SELECT value FROM settings WHERE key = 'default_agents_seeded_v2'")
     .get() as { value: string } | undefined;
   if (seeded?.value === "1") {
     return;
@@ -258,7 +300,7 @@ export function seedDefaultAgents(db: AppDatabase): void {
     );
   }
   db.prepare(
-    `INSERT INTO settings (key, value) VALUES ('default_agents_seeded', '1')
+    `INSERT INTO settings (key, value) VALUES ('default_agents_seeded_v2', '1')
      ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now')`,
   ).run();
 }

@@ -21,6 +21,7 @@ import {
   type WorkflowStep,
   type WorkflowStepRunStatus,
 } from "../api";
+import { WorkspacePicker } from "./WorkspacePicker";
 
 type ChoiceOption = ModelChoice & { key: string; label: string };
 
@@ -683,10 +684,10 @@ export function WorkflowsPanel({
               </label>
               <label>
                 Çalışma klasörü
-                <input
+                <WorkspacePicker
                   value={workspaceDir}
-                  onChange={(e) => onWorkspaceChange(e.target.value)}
                   disabled={running}
+                  onChange={onWorkspaceChange}
                 />
               </label>
             </div>

@@ -100,7 +100,10 @@ export function AgentsPanel({ agents, availableTools, modelOptions, onChanged }:
 
   return (
     <section className="panel">
-      <h2>Ajanlar</h2>
+      <h2>Ajanlar ve Palet Tanımları</h2>
+      <p className="muted small" style={{ marginTop: -4, marginBottom: 12 }}>
+        Buradaki tüm ajanlar (Yönetici Ajan dahil) çalışma alanı Ajan Paletinde yer alır; kuralları ve varsayılan modelleri doğrudan buradan yönetilir.
+      </p>
 
       {agents.length === 0 ? (
         <p className="muted">Henüz ajan yok. Aşağıdan yeni bir ajan oluşturun.</p>
@@ -110,8 +113,11 @@ export function AgentsPanel({ agents, availableTools, modelOptions, onChanged }:
             <li key={agent.id}>
               <div>
                 <strong>{agent.name}</strong>
+                {agent.id === "builtin-yonetici" && (
+                  <span className="badge-muted" style={{ marginLeft: 6 }}>Yönetici</span>
+                )}
                 <span className="muted"> · {agent.role}</span>
-                {agent.model && <div className="muted small">Model: {agent.model}</div>}
+                <div className="muted small">Model: {agent.model ?? "Auto"}</div>
                 <div className="small muted">
                   Araçlar:{" "}
                   {agent.tools.length > 0 ? agent.tools.map(toolLabel).join(", ") : "Yok"}
@@ -121,9 +127,11 @@ export function AgentsPanel({ agents, availableTools, modelOptions, onChanged }:
                 <button type="button" className="ghost" onClick={() => startEdit(agent)}>
                   Düzenle
                 </button>
-                <button type="button" className="ghost" onClick={() => remove(agent.id)}>
-                  Sil
-                </button>
+                {agent.id !== "builtin-yonetici" && (
+                  <button type="button" className="ghost" onClick={() => remove(agent.id)}>
+                    Sil
+                  </button>
+                )}
               </div>
             </li>
           ))}
@@ -162,7 +170,7 @@ export function AgentsPanel({ agents, availableTools, modelOptions, onChanged }:
         <label>
           Varsayılan model (isteğe bağlı)
           <select value={modelKey} onChange={(e) => setModelKey(e.target.value)}>
-            <option value="">Sohbetteki seçili modeli kullan</option>
+            <option value="">Auto (Otomatik / Sohbetteki seçili modeli kullan)</option>
             {modelOptions.map((option) => (
               <option key={option.key} value={option.key}>
                 {option.label}

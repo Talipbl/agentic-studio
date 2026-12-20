@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { runCliCompare, type CliToolStatus } from "../api";
+import { WorkspacePicker } from "./WorkspacePicker";
 
 type Props = {
   tools: CliToolStatus[];
@@ -171,11 +172,10 @@ export function ComparePanel({ tools, workspaceDir, onWorkspaceChange }: Props) 
 
         <label>
           Çalışma klasörü
-          <input
+          <WorkspacePicker
             value={workspaceDir}
-            onChange={(e) => onWorkspaceChange(e.target.value)}
-            placeholder="Çalışma klasörü"
             disabled={running}
+            onChange={onWorkspaceChange}
           />
         </label>
 

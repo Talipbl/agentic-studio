@@ -1,22 +1,38 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  cancelOrchestrationRun,
+  cancelOrchestrationStep,
+  createProject,
+  createProjectDecision,
+  deleteProject,
+  deleteProjectDecision,
   executePlan,
   fetchCapabilities,
   fetchPresets,
+  fetchProjectDecisions,
+  fetchProjects,
+  interveneOrchestration,
   planTask,
   rateEvaluation,
+  runSingleNode,
   updateCapability,
   type Agent,
   type CapabilityProfile,
   type CliToolStatus,
   type ModelChoice,
+  type OrchestrationEvent,
   type OrchestratorPlan,
   type OrchestratorPreset,
+  type OrchestratorSettings,
   type PlannedStep,
+  type PriorStepContext,
+  type Project,
+  type ProjectDecision,
   type StepTargetType,
   type TaskDomain,
   type TaskEvaluation,
 } from "../api";
+import { WorkspacePicker } from "./WorkspacePicker";
 import "../agent-grid.css";
 
 type ChoiceOption = ModelChoice & { key: string; label: string };
@@ -33,6 +49,7 @@ type Props = {
   agents: Agent[];
   cliTools: CliToolStatus[];
   modelOptions: ChoiceOption[];
+  orchestratorSettings: OrchestratorSettings;
   workspaceDir: string;
   onWorkspaceChange: (dir: string) => void;
   backendHealthy: boolean;
@@ -41,7 +58,7 @@ type Props = {
   renderSecondaryPanel: () => React.ReactNode;
 };
 
-type NodeStatus = "idle" | "running" | "done" | "error";
+type NodeStatus = "idle" | "waiting" | "running" | "done" | "stopped" | "error";
 
 type NodeMessage = {
   from: string;
@@ -62,6 +79,8 @@ type NodeStepLog = {
 type GridNode = {
   id: string;
   stepIndex?: number;
+  agentId?: string;
+  isManual?: boolean;
   name: string;
   role: string;
   model: string;
@@ -89,16 +108,18 @@ type TaskChatMsg = {
 
 type StudioTask = {
   id: string;
+  projectId?: string | null;
   title: string;
   subtitle: string;
   status: NodeStatus;
   updatedAt: string;
   presetId: string;
+  orchestratorModelKey: string;
   plan: OrchestratorPlan | null;
   selectedNodeId: string;
   openTabs: string[];
-  activeTab: string; // "chat" | nodeId
-  detailSubTab: "messages" | "steps" | "json";
+  activeTab: string; // nodeId
+  detailSubTab: "messages" | "details" | "steps" | "json";
   chatMessages: TaskChatMsg[];
   nodes: GridNode[];
   edges: GridEdge[];
@@ -108,13 +129,17 @@ const STORAGE_KEY = "agentgrid_studio_tasks_v1";
 const NODE_W = 196;
 const NODE_H = 92;
 
-const PALETTE_PRESETS = [
-  { name: "Koordinatör", role: "Planlayıcı", color: "#3b82f6" },
-  { name: "Araştırmacı", role: "Analiz / RAG", color: "#10b981" },
-  { name: "Kodlayıcı", role: "Geliştirici", color: "#f59e0b" },
-  { name: "Denetçi", role: "Güvenlik / QA", color: "#ec4899" },
-  { name: "CLI / Araç", role: "Oturumlu Kanal", color: "#8b5cf6" },
-];
+const PROJECT_COLORS = ["#3b82f6", "#10b981", "#f59e0b", "#ec4899", "#8b5cf6", "#06b6d4"];
+const AGENT_PALETTE_COLORS = ["#3b82f6", "#f59e0b", "#10b981", "#ec4899", "#8b5cf6", "#06b6d4"];
+
+function colorForAgent(agentId: string, index: number): string {
+  if (agentId === "builtin-yonetici") return "#3b82f6";
+  if (agentId === "builtin-kodcu") return "#f59e0b";
+  if (agentId === "builtin-testci") return "#10b981";
+  if (agentId === "builtin-denetci") return "#ec4899";
+  if (agentId === "builtin-planlayici") return "#8b5cf6";
+  return AGENT_PALETTE_COLORS[index % AGENT_PALETTE_COLORS.length];
+}
 
 function nowShort(): string {
   return new Date().toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" });
@@ -130,9 +155,19 @@ function nowFull(): string {
 
 function statusLabel(s: NodeStatus): string {
   if (s === "running") return "Çalışıyor";
+  if (s === "waiting") return "Alt ajan bekleniyor";
   if (s === "done") return "Tamamlandı";
+  if (s === "stopped") return "Durduruldu";
   if (s === "error") return "Hata";
   return "Bekliyor";
+}
+
+function isChatTrigger(node: GridNode): boolean {
+  return node.role === "Tetikleyici" || node.name === "Sohbet Girişi";
+}
+
+function isManagerNode(node: GridNode): boolean {
+  return node.role === "Otonom Yönlendirici" || node.role === "Planlayıcı" || node.name === "Yönetici Ajan";
 }
 
 function createBlankTask(index: number, readyLabel: string): StudioTask {
@@ -146,6 +181,7 @@ function createBlankTask(index: number, readyLabel: string): StudioTask {
     status: "idle",
     updatedAt: nowShort(),
     presetId: "builtin-preset-auto",
+    orchestratorModelKey: "auto",
     plan: null,
     selectedNodeId: orchId,
     openTabs: [orchId],
@@ -220,6 +256,7 @@ function loadStoredTasks(readyLabel: string): StudioTask[] {
       if (Array.isArray(parsed) && parsed.length > 0) {
         return parsed.map((t) => ({
           ...t,
+          orchestratorModelKey: t.orchestratorModelKey || "auto",
           status: t.status === "running" ? "idle" : t.status,
           nodes: t.nodes.map((n) => (n.status === "running" ? { ...n, status: "idle" } : n)),
         }));
@@ -231,10 +268,37 @@ function loadStoredTasks(readyLabel: string): StudioTask[] {
   return [createBlankTask(1, readyLabel)];
 }
 
+function managerRequestFromKey(key: string | undefined) {
+  if (!key || key === "auto") {
+    return { managerMode: "auto" as const };
+  }
+  const separator = key.indexOf("|");
+  if (separator <= 0) {
+    return { managerMode: "auto" as const };
+  }
+  return {
+    managerMode: "explicit" as const,
+    managerProviderId: key.slice(0, separator),
+    managerModel: key.slice(separator + 1),
+  };
+}
+
+function resolveAutoManagerLabel(
+  settings: OrchestratorSettings,
+  modelOptions: ChoiceOption[],
+): string {
+  const saved = modelOptions.find(
+    (option) => option.providerId === settings.providerId && option.model === settings.model,
+  );
+  if (saved) return saved.label;
+  return modelOptions[0]?.label ?? "model yok";
+}
+
 export function AgentGridStudio({
   agents,
   cliTools,
   modelOptions,
+  orchestratorSettings,
   workspaceDir,
   onWorkspaceChange,
   backendHealthy,
@@ -280,6 +344,8 @@ export function AgentGridStudio({
     general: "Genel",
   });
   const [runningTaskId, setRunningTaskId] = useState<string | null>(null);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
   const [planning, setPlanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -288,6 +354,28 @@ export function AgentGridStudio({
   const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
   const [scoreDraft, setScoreDraft] = useState("0.75");
+  const [sessionMenu, setSessionMenu] = useState<{ x: number; y: number; taskId: string } | null>(null);
+  const [nodeMenu, setNodeMenu] = useState<{ x: number; y: number; nodeId: string } | null>(null);
+
+  // Dedicated Görev Sohbeti panel, node linking, single-node run & projects
+  const [showChatPanel, setShowChatPanel] = useState(true);
+  const chatInputRef = useRef<HTMLInputElement | null>(null);
+  const [linkingFromNodeId, setLinkingFromNodeId] = useState<string | null>(null);
+  const [singleRunPrompt, setSingleRunPrompt] = useState("");
+  const [singleRunningNodeId, setSingleRunningNodeId] = useState<string | null>(null);
+  const singleAbortRef = useRef<AbortController | null>(null);
+
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [creatingProject, setCreatingProject] = useState(false);
+  const [newProjectName, setNewProjectName] = useState("");
+  const [newProjectColor, setNewProjectColor] = useState(PROJECT_COLORS[0]);
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [decisionsModal, setDecisionsModal] = useState<{
+    project: Project;
+    decisions: ProjectDecision[];
+  } | null>(null);
+  const [newDecisionTitle, setNewDecisionTitle] = useState("");
+  const [newDecisionSummary, setNewDecisionSummary] = useState("");
 
   const activeTask = useMemo(
     () => tasks.find((t) => t.id === activeTaskId) ?? tasks[0],
@@ -304,15 +392,43 @@ export function AgentGridStudio({
   }, [tasks]);
 
   const loadMeta = useCallback(async () => {
-    const [capRes, presetRes] = await Promise.all([fetchCapabilities(), fetchPresets()]);
+    const [capRes, presetRes, projRes] = await Promise.all([
+      fetchCapabilities(),
+      fetchPresets(),
+      fetchProjects().catch(() => ({ projects: [] as Project[] })),
+    ]);
     setProfiles(capRes.profiles);
     setDomainLabels(capRes.domainLabels);
     setPresets(presetRes.presets);
+    setProjects(projRes.projects);
   }, []);
 
   useEffect(() => {
     void loadMeta().catch(() => undefined);
   }, [loadMeta]);
+
+  useEffect(() => {
+    if (!sessionMenu && !nodeMenu) return;
+    const close = () => {
+      setSessionMenu(null);
+      setNodeMenu(null);
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [sessionMenu, nodeMenu]);
+
+  useEffect(() => {
+    if (!linkingFromNodeId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLinkingFromNodeId(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [linkingFromNodeId]);
 
   const updateTask = useCallback((taskId: string, updater: (t: StudioTask) => StudioTask) => {
     setTasks((prev) => prev.map((t) => (t.id === taskId ? updater(t) : t)));
@@ -323,6 +439,49 @@ export function AgentGridStudio({
     setTasks((prev) => [next, ...prev]);
     setActiveTaskId(next.id);
     onChangeSecondaryView(null);
+    setSessionMenu(null);
+  }
+
+  function openSession(taskId: string) {
+    setActiveTaskId(taskId);
+    onChangeSecondaryView(null);
+    setSessionMenu(null);
+  }
+
+  function renameSession(taskId: string) {
+    const current = tasks.find((t) => t.id === taskId);
+    if (!current) return;
+    const nextTitle = window.prompt("Oturum adı", current.title)?.trim();
+    setSessionMenu(null);
+    if (!nextTitle) return;
+    updateTask(taskId, (t) => ({ ...t, title: nextTitle, updatedAt: nowShort() }));
+  }
+
+  function deleteSession(taskId: string) {
+    const current = tasks.find((t) => t.id === taskId);
+    if (!current) return;
+    if (current.status === "running") {
+      setError("Çalışan oturum silinemez. Önce durdurun.");
+      setSessionMenu(null);
+      return;
+    }
+    if (!window.confirm(`"${current.title}" oturumu silinsin mi?`)) {
+      setSessionMenu(null);
+      return;
+    }
+    setTasks((prev) => {
+      const next = prev.filter((t) => t.id !== taskId);
+      if (next.length === 0) {
+        const blank = createBlankTask(1, readySummary);
+        setActiveTaskId(blank.id);
+        return [blank];
+      }
+      if (activeTaskId === taskId) {
+        setActiveTaskId(next[0].id);
+      }
+      return next;
+    });
+    setSessionMenu(null);
   }
 
   function buildGraphFromPlan(
@@ -367,7 +526,10 @@ export function AgentGridStudio({
       id: `${taskId}_orch`,
       name: "Yönetici Ajan",
       role: "Planlayıcı",
-      model: nextPlan.decidedBy === "user_override" ? "Kullanıcı Müdahalesi" : "Yetenek Router",
+      model:
+        nextPlan.decidedBy === "user_override"
+          ? "Kullanıcı Müdahalesi"
+          : (nextPlan.managerLabel ?? "Yetenek Router"),
       color: "#3b82f6",
       x: 260,
       y: 110,
@@ -416,50 +578,125 @@ export function AgentGridStudio({
       },
     };
 
-    const colors = ["#10b981", "#f59e0b", "#ec4899", "#06b6d4"];
-    const stepNodes: GridNode[] = nextPlan.steps.map((step, idx) => ({
-      id: `${taskId}_step_${idx}`,
-      stepIndex: idx,
-      name: step.name,
-      role: step.targetType === "cli" ? "Oturumlu CLI" : step.targetType === "agent" ? "Ajan" : "Model",
-      model: step.targetLabel,
-      color: colors[idx % colors.length],
-      x: 510 + idx * 240,
-      y: nextPlan.steps.length === 1 ? 110 : 45 + (idx % 2) * 140,
-      status: "idle",
-      duration: "—",
-      systemPrompt: step.instruction,
-      messages: [
-        {
-          from: "Yönetici Ajan",
-          to: step.name,
-          time: t,
-          type: "input",
-          text: `${step.instruction}\n\nSeçim gerekçesi: ${step.reason}`,
+    const colors = ["#10b981", "#f59e0b", "#ec4899", "#06b6d4", "#a855f7"];
+    const stepIndexById = new Map<string, number>();
+    nextPlan.steps.forEach((s, idx) => stepIndexById.set(s.id, idx));
+
+    const hasExplicitDag = nextPlan.steps.some(
+      (s) => (s.dependsOn && s.dependsOn.length > 0) || Boolean(s.parentStepId) || Boolean(s.isSubAgent),
+    );
+
+    const depths = new Map<number, number>();
+    const computeDepth = (idx: number, visited = new Set<number>()): number => {
+      if (depths.has(idx)) return depths.get(idx)!;
+      if (visited.has(idx)) return 0;
+      visited.add(idx);
+      const step = nextPlan.steps[idx];
+      if (!hasExplicitDag) {
+        depths.set(idx, idx);
+        return idx;
+      }
+      const parents: number[] = [];
+      if (step.parentStepId && stepIndexById.has(step.parentStepId)) {
+        parents.push(stepIndexById.get(step.parentStepId)!);
+      }
+      for (const depId of step.dependsOn ?? []) {
+        if (stepIndexById.has(depId)) {
+          parents.push(stepIndexById.get(depId)!);
+        }
+      }
+      const d = parents.length === 0 ? 0 : Math.max(...parents.map((p) => computeDepth(p, visited))) + 1;
+      depths.set(idx, d);
+      return d;
+    };
+
+    const columnBuckets = new Map<number, number[]>();
+    nextPlan.steps.forEach((_, idx) => {
+      const d = computeDepth(idx);
+      const bucket = columnBuckets.get(d) ?? [];
+      bucket.push(idx);
+      columnBuckets.set(d, bucket);
+    });
+
+    const stepNodes: GridNode[] = nextPlan.steps.map((step, idx) => {
+      const depth = depths.get(idx) ?? idx;
+      const bucket = columnBuckets.get(depth) ?? [idx];
+      const row = bucket.indexOf(idx);
+      const y =
+        bucket.length === 1
+          ? 110
+          : 36 + row * 124;
+      const baseRole =
+        step.targetType === "cli" ? "Oturumlu CLI" : step.targetType === "agent" ? "Ajan" : "Model";
+
+      return {
+        id: `${taskId}_step_${idx}`,
+        stepIndex: idx,
+        name: step.name,
+        role: step.isSubAgent ? `Alt Ajan · ${baseRole}` : baseRole,
+        model: step.targetLabel,
+        color: colors[idx % colors.length],
+        x: 500 + depth * 245,
+        y,
+        status: "idle",
+        duration: "—",
+        systemPrompt: step.instruction,
+        messages: [
+          {
+            from: "Yönetici Ajan",
+            to: step.name,
+            time: t,
+            type: "input",
+            text: `${step.instruction}\n\nSeçim gerekçesi: ${step.reason}`,
+          },
+        ],
+        steps: [
+          {
+            name: "Kanal Ataması",
+            tool: `${step.targetType}.${step.targetId}`,
+            duration: "—",
+            status: "idle",
+            detail: step.targetLabel,
+          },
+        ],
+        jsonOutput: {
+          targetType: step.targetType,
+          targetId: step.targetId,
+          model: step.model,
+          score: step.score,
+          isSubAgent: Boolean(step.isSubAgent),
+          dependsOn: step.dependsOn ?? [],
         },
-      ],
-      steps: [
-        {
-          name: "Kanal Ataması",
-          tool: `${step.targetType}.${step.targetId}`,
-          duration: "—",
-          status: "idle",
-          detail: step.targetLabel,
-        },
-      ],
-      jsonOutput: {
-        targetType: step.targetType,
-        targetId: step.targetId,
-        model: step.model,
-        score: step.score,
-      },
-    }));
+      };
+    });
 
     const nextEdges: GridEdge[] = [{ from: triggerNode.id, to: coordinatorNode.id }];
     if (stepNodes.length > 0) {
-      nextEdges.push({ from: coordinatorNode.id, to: stepNodes[0].id });
-      for (let i = 1; i < stepNodes.length; i++) {
-        nextEdges.push({ from: stepNodes[i - 1].id, to: stepNodes[i].id });
+      if (!hasExplicitDag) {
+        nextEdges.push({ from: coordinatorNode.id, to: stepNodes[0].id });
+        for (let i = 1; i < stepNodes.length; i++) {
+          nextEdges.push({ from: stepNodes[i - 1].id, to: stepNodes[i].id });
+        }
+      } else {
+        nextPlan.steps.forEach((step, idx) => {
+          const targetNodeId = stepNodes[idx].id;
+          const upstreamIds = new Set<string>();
+          if (step.parentStepId && stepIndexById.has(step.parentStepId)) {
+            upstreamIds.add(stepNodes[stepIndexById.get(step.parentStepId)!].id);
+          }
+          for (const depId of step.dependsOn ?? []) {
+            if (stepIndexById.has(depId)) {
+              upstreamIds.add(stepNodes[stepIndexById.get(depId)!].id);
+            }
+          }
+          if (upstreamIds.size === 0) {
+            nextEdges.push({ from: coordinatorNode.id, to: targetNodeId });
+          } else {
+            for (const fromId of upstreamIds) {
+              nextEdges.push({ from: fromId, to: targetNodeId });
+            }
+          }
+        });
       }
     }
 
@@ -476,6 +713,8 @@ export function AgentGridStudio({
         task: promptText.trim(),
         workspaceDir: workspaceDir.trim() || undefined,
         presetId: activeTask.presetId || null,
+        projectId: activeTask.projectId ?? null,
+        ...managerRequestFromKey(activeTask.orchestratorModelKey),
       });
       const { nextNodes, nextEdges } = buildGraphFromPlan(taskId, res.plan);
       const firstStepId = nextNodes[2]?.id ?? nextNodes[1].id;
@@ -499,10 +738,472 @@ export function AgentGridStudio({
     }
   }
 
-  async function runActiveTask(promptOverride?: string) {
-    if (!activeTask || runningTaskId) return;
+  function collectPriorSteps(task: StudioTask): PriorStepContext[] {
+    return task.nodes
+      .filter((n) => n.stepIndex !== undefined && (n.status === "done" || n.status === "stopped" || n.status === "error" || n.status === "running"))
+      .map((n) => {
+        const lastOut = [...n.messages].reverse().find((m) => m.type === "output")?.text ?? "";
+        return {
+          name: n.name,
+          status: n.status === "done" ? "done" : n.status === "error" ? "error" : "stopped",
+          output: lastOut.trim() || "(Çıktı henüz yok)",
+        };
+      });
+  }
+
+  function handleOrchestrationEvent(taskId: string, ev: OrchestrationEvent) {
+    if (ev.type === "run_started") {
+      activeRunIdRef.current = ev.runId;
+      setActiveRunId(ev.runId);
+    } else if (ev.type === "manager_intervention") {
+      updateTask(taskId, (t) => ({
+        ...t,
+        chatMessages: [
+          ...t.chatMessages,
+          {
+            sender: "Yönetici Ajan",
+            role: "agent",
+            time: nowShort(),
+            text: `Müdahale değerlendirildi: ${ev.note}`,
+          },
+        ],
+      }));
+    } else if (ev.type === "plan_ready") {
+      const { nextNodes, nextEdges } = buildGraphFromPlan(taskId, ev.plan);
+      updateTask(taskId, (t) => {
+        const lastMsg = t.chatMessages[t.chatMessages.length - 1];
+        const alreadyLogged =
+          lastMsg?.role === "agent" && lastMsg.text.includes(ev.plan.reasoning);
+        return {
+          ...t,
+          plan: ev.plan,
+          nodes: nextNodes,
+          edges: nextEdges,
+          chatMessages: alreadyLogged
+            ? t.chatMessages
+            : [
+                ...t.chatMessages,
+                {
+                  sender: "Yönetici Ajan",
+                  role: "agent",
+                  time: nowShort(),
+                  text: ev.plan.reasoning,
+                },
+              ],
+        };
+      });
+    } else if (ev.type === "subagent_spawned") {
+      const parentNodeId = `${taskId}_step_${ev.parentStepIndex}`;
+      const newNodeId = `${taskId}_step_${ev.stepIndex}`;
+      const tNow = nowFull();
+      updateTask(taskId, (t) => {
+        const parent = t.nodes.find((n) => n.id === parentNodeId);
+        const existingSubs = t.edges.filter((e) => e.from === parentNodeId).length;
+        const candidateX = (parent?.x ?? 500) + 245;
+        let candidateY = Math.max(24, (parent?.y ?? 110) + existingSubs * 124 - 44);
+        // Mevcut düğümlerle çakışmayı engelle
+        while (
+          t.nodes.some(
+            (n) => Math.abs(n.x - candidateX) < 190 && Math.abs(n.y - candidateY) < 96,
+          )
+        ) {
+          candidateY += 120;
+        }
+        const subNode: GridNode = {
+          id: newNodeId,
+          stepIndex: ev.stepIndex,
+          name: ev.step.name,
+          role: "Alt Ajan · Dinamik",
+          model: ev.step.targetLabel,
+          color: "#a855f7",
+          x: candidateX,
+          y: candidateY,
+          status: "idle",
+          duration: "—",
+          systemPrompt: ev.step.instruction,
+          messages: [
+            {
+              from: parent?.name ?? "Üst Ajan",
+              to: ev.step.name,
+              time: tNow,
+              type: "handoff",
+              text: ev.step.instruction,
+            },
+          ],
+          steps: [
+            {
+              name: "Alt Ajan Açıldı",
+              tool: "subagent.spawn",
+              duration: "0ms",
+              status: "done",
+              detail: ev.step.targetLabel,
+            },
+          ],
+          jsonOutput: {
+            parentStepIndex: ev.parentStepIndex,
+            targetType: ev.step.targetType,
+            targetId: ev.step.targetId,
+            model: ev.step.model,
+            isSubAgent: true,
+          },
+        };
+        return {
+          ...t,
+          plan: t.plan ? { ...t.plan, steps: [...t.plan.steps, ev.step] } : t.plan,
+          nodes: [...t.nodes, subNode],
+          edges: [...t.edges, { from: parentNodeId, to: newNodeId }],
+          openTabs: t.openTabs.includes(newNodeId) ? t.openTabs : [...t.openTabs, newNodeId],
+        };
+      });
+    } else if (ev.type === "step_waiting") {
+      const nodeId = `${taskId}_step_${ev.stepIndex}`;
+      updateTask(taskId, (t) => ({
+        ...t,
+        nodes: t.nodes.map((n) =>
+          n.id === nodeId
+            ? {
+                ...n,
+                status: "waiting",
+                steps: [
+                  ...n.steps,
+                  {
+                    name: "Alt Ajanlar Bekleniyor",
+                    tool: "subagent.wait",
+                    duration: "…",
+                    status: "waiting",
+                    detail: ev.reason,
+                  },
+                ],
+              }
+            : n,
+        ),
+      }));
+    } else if (ev.type === "step_start") {
+      const nodeId = `${taskId}_step_${ev.stepIndex}`;
+      updateTask(taskId, (t) => ({
+        ...t,
+        selectedNodeId: nodeId,
+        openTabs: t.openTabs.includes(nodeId) ? t.openTabs : [...t.openTabs, nodeId],
+        nodes: t.nodes.map((n) => {
+          if (n.id !== nodeId) return n;
+          const isResumingAfterWait = n.status === "waiting";
+          const nextSteps = isResumingAfterWait
+            ? [
+                ...n.steps.map((s) =>
+                  s.status === "waiting" ? { ...s, status: "done" as NodeStatus, duration: "✓" } : s,
+                ),
+                {
+                  name: "Alt Ajan Sonuçları Entegre Ediliyor",
+                  tool: `${ev.step.targetType}.${ev.step.targetId}`,
+                  duration: "…",
+                  status: "running" as NodeStatus,
+                  detail: ev.step.targetLabel,
+                },
+              ]
+            : [
+                ...n.steps,
+                {
+                  name: "Görev Yürütülüyor",
+                  tool: `${ev.step.targetType}.${ev.step.targetId}`,
+                  duration: "…",
+                  status: "running" as NodeStatus,
+                  detail: ev.step.targetLabel,
+                },
+              ];
+          const hasOpenOutput =
+            isResumingAfterWait &&
+            n.messages.length > 0 &&
+            n.messages[n.messages.length - 1].type === "output";
+          return {
+            ...n,
+            model: ev.step.targetLabel,
+            status: "running",
+            messages: hasOpenOutput
+              ? n.messages
+              : [
+                  ...n.messages,
+                  { from: n.name, to: "Canlı Akış", time: nowFull(), type: "output", text: "" },
+                ],
+            steps: nextSteps,
+          };
+        }),
+      }));
+    } else if (ev.type === "step_delta") {
+      const nodeId = `${taskId}_step_${ev.stepIndex}`;
+      updateTask(taskId, (t) => ({
+        ...t,
+        nodes: t.nodes.map((n) => {
+          if (n.id !== nodeId) return n;
+          const msgs = [...n.messages];
+          const last = msgs[msgs.length - 1];
+          if (last && last.type === "output") {
+            msgs[msgs.length - 1] = { ...last, text: last.text + ev.text };
+          } else {
+            msgs.push({ from: n.name, to: "Çıktı", time: nowFull(), type: "output", text: ev.text });
+          }
+          return { ...n, messages: msgs };
+        }),
+      }));
+    } else if (ev.type === "step_done") {
+      const nodeId = `${taskId}_step_${ev.stepIndex}`;
+      const durText = `${(ev.latencyMs / 1000).toFixed(1)}s`;
+      updateTask(taskId, (t) => ({
+        ...t,
+        nodes: t.nodes.map((n) => {
+          if (n.id !== nodeId) return n;
+          const msgs = [...n.messages];
+          const last = msgs[msgs.length - 1];
+          if (last && last.type === "output") {
+            msgs[msgs.length - 1] = { ...last, text: ev.output };
+          }
+          const steps = n.steps.map((s, idx) =>
+            idx === n.steps.length - 1
+              ? { ...s, name: "Görev Tamamlandı", duration: durText, status: "done" as NodeStatus }
+              : s,
+          );
+          return {
+            ...n,
+            status: "done",
+            duration: durText,
+            messages: msgs,
+            steps,
+            jsonOutput: { ...n.jsonOutput, status: "done", latencyMs: ev.latencyMs },
+          };
+        }),
+      }));
+    } else if (ev.type === "step_stopped") {
+      const nodeId = `${taskId}_step_${ev.stepIndex}`;
+      const durText = `${(ev.latencyMs / 1000).toFixed(1)}s`;
+      updateTask(taskId, (t) => ({
+        ...t,
+        nodes: t.nodes.map((n) => {
+          if (n.id !== nodeId) return n;
+          const msgs = [...n.messages];
+          const last = msgs[msgs.length - 1];
+          if (last && last.type === "output") {
+            msgs[msgs.length - 1] = { ...last, text: ev.partialOutput };
+          } else {
+            msgs.push({ from: "Sistem", to: n.name, time: nowFull(), type: "output", text: ev.partialOutput });
+          }
+          return {
+            ...n,
+            status: "stopped",
+            duration: durText,
+            messages: msgs,
+            steps: [
+              ...n.steps,
+              { name: "Durduruldu", tool: "user.stop", duration: durText, status: "stopped", detail: ev.reason },
+            ],
+            jsonOutput: { ...n.jsonOutput, status: "stopped", latencyMs: ev.latencyMs },
+          };
+        }),
+        chatMessages: [
+          ...t.chatMessages,
+          { sender: "Sistem", role: "agent", time: nowShort(), text: ev.reason },
+        ],
+      }));
+    } else if (ev.type === "step_error") {
+      const nodeId = `${taskId}_step_${ev.stepIndex}`;
+      const durText = `${(ev.latencyMs / 1000).toFixed(1)}s`;
+      updateTask(taskId, (t) => ({
+        ...t,
+        status: "error",
+        nodes: t.nodes.map((n) =>
+          n.id === nodeId
+            ? {
+                ...n,
+                status: "error",
+                duration: durText,
+                messages: [
+                  ...n.messages,
+                  { from: "Sistem", to: n.name, time: nowFull(), type: "output", text: `Hata: ${ev.message}` },
+                ],
+                steps: [
+                  ...n.steps,
+                  { name: "Hata", tool: "runtime.error", duration: durText, status: "error", detail: ev.message },
+                ],
+              }
+            : n,
+        ),
+        chatMessages: [
+          ...t.chatMessages,
+          { sender: "Sistem", role: "agent", time: nowShort(), text: `Adım hatası: ${ev.message}` },
+        ],
+      }));
+    } else if (ev.type === "evaluation_recorded") {
+      const nodeId = `${taskId}_step_${ev.stepIndex}`;
+      updateTask(taskId, (t) => ({
+        ...t,
+        nodes: t.nodes.map((n) =>
+          n.id === nodeId
+            ? {
+                ...n,
+                evaluation: ev.evaluation,
+                jsonOutput: {
+                  ...n.jsonOutput,
+                  capabilityScore: ev.profile.score,
+                  managerNote: ev.profile.managerNotes,
+                },
+              }
+            : n,
+        ),
+      }));
+      void loadMeta().catch(() => undefined);
+    } else if (ev.type === "orchestration_done") {
+      updateTask(taskId, (t) => ({
+        ...t,
+        status:
+          ev.status === "completed" ? "done" : ev.status === "stopped" ? "stopped" : "error",
+        updatedAt: nowShort(),
+        nodes: t.nodes.map((n) =>
+          n.status === "running" || n.status === "waiting"
+            ? { ...n, status: ev.status === "stopped" ? "stopped" : "done" }
+            : n,
+        ),
+        chatMessages:
+          ev.finalOutput
+            ? [
+                ...t.chatMessages,
+                {
+                  sender:
+                    ev.finalStepName ??
+                    [...t.nodes].reverse().find((n) => !n.role.includes("Dinamik"))?.name ??
+                    t.nodes[t.nodes.length - 1]?.name ??
+                    "Yönetici Ajan",
+                  role: "agent",
+                  time: nowShort(),
+                  text: ev.finalOutput,
+                },
+              ]
+            : t.chatMessages,
+      }));
+    }
+  }
+
+  async function handleStopRun() {
+    const runId = activeRunIdRef.current;
+    const taskId = runningTaskId;
+    if (runId) {
+      await cancelOrchestrationRun(runId).catch(() => undefined);
+    }
+    abortRef.current?.abort();
+    if (taskId) {
+      updateTask(taskId, (t) => ({
+        ...t,
+        status: "stopped",
+        updatedAt: nowShort(),
+        nodes: t.nodes.map((n) =>
+          n.status === "running" || n.status === "waiting" ? { ...n, status: "stopped" } : n,
+        ),
+        chatMessages: [
+          ...t.chatMessages,
+          {
+            sender: "Sistem",
+            role: "agent",
+            time: nowShort(),
+            text: "Akış durduruldu. Yeni bir yönlendirme yazarsanız Yönetici Ajan mevcut durumu değerlendirip devam edecektir.",
+          },
+        ],
+      }));
+    }
+  }
+
+  async function handleStopStep(stepIndex: number) {
+    const runId = activeRunIdRef.current;
+    if (!runId) return;
+    await cancelOrchestrationStep(runId, stepIndex).catch(() => undefined);
+  }
+
+  async function handleUserIntervention(messageOverride?: string) {
+    if (!activeTask) return;
     const taskId = activeTask.id;
+    const message = (messageOverride ?? chatInput).trim();
+    if (!message) return;
+
+    const priorSteps = collectPriorSteps(activeTask);
+    const originalTask = activeTask.plan?.task || activeTask.subtitle || message;
+
+    // Eğer şu an çalışıyorsa önce mevcut akışı iptal et
+    if (runningTaskId === taskId) {
+      const runId = activeRunIdRef.current;
+      if (runId) {
+        await cancelOrchestrationRun(runId).catch(() => undefined);
+      }
+      abortRef.current?.abort();
+      await new Promise((r) => setTimeout(r, 120));
+    }
+
+    setError(null);
+    setChatInput("");
+    setRunningTaskId(taskId);
+    const tShort = nowShort();
+    updateTask(taskId, (t) => ({
+      ...t,
+      status: "running",
+      updatedAt: tShort,
+      chatMessages: [
+        ...t.chatMessages,
+        { sender: "Kullanıcı (Müdahale)", role: "user", time: tShort, text: message },
+      ],
+    }));
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    try {
+      await interveneOrchestration(
+        {
+          originalTask,
+          intervention: message,
+          priorSteps,
+          workspaceDir: workspaceDir.trim() || undefined,
+          presetId: activeTask.presetId || null,
+          projectId: activeTask.projectId ?? null,
+          ...managerRequestFromKey(activeTask.orchestratorModelKey),
+        },
+        (ev) => handleOrchestrationEvent(taskId, ev),
+        controller.signal,
+      );
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        const msg = err instanceof Error ? err.message : "Müdahale çalıştırılamadı.";
+        setError(msg);
+        updateTask(taskId, (t) => ({
+          ...t,
+          status: "error",
+          nodes: t.nodes.map((n) => (n.status === "running" ? { ...n, status: "error" } : n)),
+        }));
+      }
+    } finally {
+      abortRef.current = null;
+      activeRunIdRef.current = null;
+      setActiveRunId(null);
+      setRunningTaskId(null);
+      await loadMeta().catch(() => undefined);
+    }
+  }
+
+  async function runActiveTask(promptOverride?: string) {
+    if (!activeTask) return;
     const text = (promptOverride ?? chatInput).trim();
+
+    // Çalışırken mesaj gönderildiyse veya durdurulmuş bir görevde yeni yönlendirme yazıldıysa yönetici müdahale akışını kullan
+    if (runningTaskId === activeTask.id && text) {
+      await handleUserIntervention(text);
+      return;
+    }
+    if (runningTaskId) return;
+
+    if (
+      text &&
+      (activeTask.status === "stopped" || activeTask.status === "error") &&
+      collectPriorSteps(activeTask).length > 0
+    ) {
+      await handleUserIntervention(text);
+      return;
+    }
+
+    const taskId = activeTask.id;
     const explicitPlan =
       !text && activeTask.plan ? activeTask.plan : text && activeTask.plan?.task === text ? activeTask.plan : undefined;
 
@@ -538,169 +1239,19 @@ export function AgentGridStudio({
     try {
       await executePlan(
         explicitPlan
-          ? { plan: explicitPlan, workspaceDir: workspaceDir.trim() || undefined }
+          ? {
+              plan: explicitPlan,
+              workspaceDir: workspaceDir.trim() || undefined,
+              projectId: activeTask.projectId ?? null,
+            }
           : {
               task: text,
               workspaceDir: workspaceDir.trim() || undefined,
               presetId: activeTask.presetId || null,
+              projectId: activeTask.projectId ?? null,
+              ...managerRequestFromKey(activeTask.orchestratorModelKey),
             },
-        (ev) => {
-          if (ev.type === "plan_ready") {
-            const { nextNodes, nextEdges } = buildGraphFromPlan(taskId, ev.plan);
-            updateTask(taskId, (t) => ({
-              ...t,
-              plan: ev.plan,
-              nodes: nextNodes,
-              edges: nextEdges,
-              chatMessages: [
-                ...t.chatMessages,
-                {
-                  sender: "Yönetici Ajan",
-                  role: "agent",
-                  time: nowShort(),
-                  text: ev.plan.reasoning,
-                },
-              ],
-            }));
-          } else if (ev.type === "step_start") {
-            const nodeId = `${taskId}_step_${ev.stepIndex}`;
-            updateTask(taskId, (t) => ({
-              ...t,
-              selectedNodeId: nodeId,
-              openTabs: t.openTabs.includes(nodeId) ? t.openTabs : [...t.openTabs, nodeId],
-              nodes: t.nodes.map((n) =>
-                n.id === nodeId
-                  ? {
-                      ...n,
-                      status: "running",
-                      messages: [
-                        ...n.messages,
-                        { from: n.name, to: "Canlı Akış", time: nowFull(), type: "output", text: "" },
-                      ],
-                      steps: [
-                        ...n.steps,
-                        {
-                          name: "Görev Yürütülüyor",
-                          tool: `${ev.step.targetType}.${ev.step.targetId}`,
-                          duration: "…",
-                          status: "running",
-                          detail: ev.step.targetLabel,
-                        },
-                      ],
-                    }
-                  : n,
-              ),
-            }));
-          } else if (ev.type === "step_delta") {
-            const nodeId = `${taskId}_step_${ev.stepIndex}`;
-            updateTask(taskId, (t) => ({
-              ...t,
-              nodes: t.nodes.map((n) => {
-                if (n.id !== nodeId) return n;
-                const msgs = [...n.messages];
-                const last = msgs[msgs.length - 1];
-                if (last && last.type === "output") {
-                  msgs[msgs.length - 1] = { ...last, text: last.text + ev.text };
-                } else {
-                  msgs.push({ from: n.name, to: "Çıktı", time: nowFull(), type: "output", text: ev.text });
-                }
-                return { ...n, messages: msgs };
-              }),
-            }));
-          } else if (ev.type === "step_done") {
-            const nodeId = `${taskId}_step_${ev.stepIndex}`;
-            const durText = `${(ev.latencyMs / 1000).toFixed(1)}s`;
-            updateTask(taskId, (t) => ({
-              ...t,
-              nodes: t.nodes.map((n) => {
-                if (n.id !== nodeId) return n;
-                const msgs = [...n.messages];
-                const last = msgs[msgs.length - 1];
-                if (last && last.type === "output") {
-                  msgs[msgs.length - 1] = { ...last, text: ev.output };
-                }
-                const steps = n.steps.map((s, idx) =>
-                  idx === n.steps.length - 1
-                    ? { ...s, name: "Görev Tamamlandı", duration: durText, status: "done" as NodeStatus }
-                    : s,
-                );
-                return {
-                  ...n,
-                  status: "done",
-                  duration: durText,
-                  messages: msgs,
-                  steps,
-                  jsonOutput: { ...n.jsonOutput, status: "done", latencyMs: ev.latencyMs },
-                };
-              }),
-            }));
-          } else if (ev.type === "step_error") {
-            const nodeId = `${taskId}_step_${ev.stepIndex}`;
-            const durText = `${(ev.latencyMs / 1000).toFixed(1)}s`;
-            updateTask(taskId, (t) => ({
-              ...t,
-              status: "error",
-              nodes: t.nodes.map((n) =>
-                n.id === nodeId
-                  ? {
-                      ...n,
-                      status: "error",
-                      duration: durText,
-                      messages: [
-                        ...n.messages,
-                        { from: "Sistem", to: n.name, time: nowFull(), type: "output", text: `Hata: ${ev.message}` },
-                      ],
-                      steps: [
-                        ...n.steps,
-                        { name: "Hata", tool: "runtime.error", duration: durText, status: "error", detail: ev.message },
-                      ],
-                    }
-                  : n,
-              ),
-              chatMessages: [
-                ...t.chatMessages,
-                { sender: "Sistem", role: "agent", time: nowShort(), text: `Adım hatası: ${ev.message}` },
-              ],
-            }));
-          } else if (ev.type === "evaluation_recorded") {
-            const nodeId = `${taskId}_step_${ev.stepIndex}`;
-            updateTask(taskId, (t) => ({
-              ...t,
-              nodes: t.nodes.map((n) =>
-                n.id === nodeId
-                  ? {
-                      ...n,
-                      evaluation: ev.evaluation,
-                      jsonOutput: {
-                        ...n.jsonOutput,
-                        capabilityScore: ev.profile.score,
-                        managerNote: ev.profile.managerNotes,
-                      },
-                    }
-                  : n,
-              ),
-            }));
-            void loadMeta().catch(() => undefined);
-          } else if (ev.type === "orchestration_done") {
-            updateTask(taskId, (t) => ({
-              ...t,
-              status: ev.status === "completed" ? "done" : "error",
-              updatedAt: nowShort(),
-              chatMessages:
-                ev.finalOutput
-                  ? [
-                      ...t.chatMessages,
-                      {
-                        sender: t.nodes[t.nodes.length - 1]?.name ?? "Yönetici Ajan",
-                        role: "agent",
-                        time: nowShort(),
-                        text: ev.finalOutput,
-                      },
-                    ]
-                  : t.chatMessages,
-            }));
-          }
-        },
+        (ev) => handleOrchestrationEvent(taskId, ev),
         controller.signal,
       );
     } catch (err) {
@@ -715,43 +1266,411 @@ export function AgentGridStudio({
       }
     } finally {
       abortRef.current = null;
+      activeRunIdRef.current = null;
+      setActiveRunId(null);
       setRunningTaskId(null);
       await loadMeta().catch(() => undefined);
     }
   }
 
-  function addAgentFromPalette(preset: (typeof PALETTE_PRESETS)[number]) {
+  function addAgentFromPalette(agent: Agent, idx: number) {
     if (!activeTask) return;
     const newId = `ag_${Date.now().toString(36)}`;
-    const lastNode = activeTask.nodes[activeTask.nodes.length - 1];
+    const anchorNode =
+      activeTask.nodes.find((n) => n.id === activeTask.selectedNodeId) ??
+      activeTask.nodes[activeTask.nodes.length - 1];
+    const resolvedModelLabel = agent.model
+      ? (modelOptions.find((o) => o.providerId === agent.providerId && o.model === agent.model)
+          ?.label ?? agent.model)
+      : `Auto · ${resolveAutoManagerLabel(orchestratorSettings, modelOptions)}`;
+    const candidateX = anchorNode ? anchorNode.x + 235 : 140;
+    let candidateY = anchorNode ? anchorNode.y : 110;
+    while (
+      activeTask.nodes.some(
+        (n) => Math.abs(n.x - candidateX) < 185 && Math.abs(n.y - candidateY) < 92,
+      )
+    ) {
+      candidateY += 116;
+    }
     const newNode: GridNode = {
       id: newId,
-      name: `${preset.name} #${activeTask.nodes.length}`,
-      role: preset.role,
-      model: readySummary,
-      color: preset.color,
-      x: lastNode ? Math.min(760, lastNode.x + 220) : 120,
-      y: lastNode ? (lastNode.y > 160 ? 50 : 190) : 110,
+      agentId: agent.id,
+      isManual: true,
+      name: `${agent.name} #${activeTask.nodes.length}`,
+      role: agent.role,
+      model: resolvedModelLabel,
+      color: colorForAgent(agent.id, idx),
+      x: candidateX,
+      y: candidateY,
       status: "idle",
       duration: "—",
-      systemPrompt: `${preset.name} olarak üst düğümden gelen görevi yürütür.`,
+      systemPrompt: agent.systemPrompt || `${agent.name} olarak bağlı ajandan gelen görevi yürütür.`,
       messages: [
-        { from: "Sistem", to: preset.name, time: nowFull(), type: "thought", text: "Görev gridine eklendi." },
+        {
+          from: "Sistem",
+          to: agent.name,
+          time: nowFull(),
+          type: "thought",
+          text: anchorNode
+            ? `Grid'e eklendi ve "${anchorNode.name}" düğümüne bağlandı.`
+            : "Görev gridine eklendi.",
+        },
       ],
       steps: [
-        { name: "Ajan Oluşturma", tool: "agent.spawn", duration: "0ms", status: "done", detail: "Bağlantı kuruldu." },
+        {
+          name: "Ajan Oluşturma",
+          tool: `agent.${agent.id}`,
+          duration: "0ms",
+          status: "done",
+          detail: resolvedModelLabel,
+        },
       ],
-      jsonOutput: { agent: preset.name, role: preset.role },
+      jsonOutput: {
+        agentId: agent.id,
+        agent: agent.name,
+        role: agent.role,
+        isManual: true,
+        model: agent.model ?? "auto",
+      },
     };
     updateTask(activeTask.id, (t) => ({
       ...t,
       nodes: [...t.nodes, newNode],
-      edges: lastNode ? [...t.edges, { from: lastNode.id, to: newId }] : t.edges,
+      edges: anchorNode ? [...t.edges, { from: anchorNode.id, to: newId }] : t.edges,
       selectedNodeId: newId,
       openTabs: t.openTabs.includes(newId) ? t.openTabs : [...t.openTabs, newId],
       activeTab: newId,
     }));
+    setPaletteOpen(false);
     setDrawerCollapsed(false);
+  }
+
+  function connectNodes(fromId: string, toId: string) {
+    if (!activeTask || fromId === toId) {
+      setLinkingFromNodeId(null);
+      return;
+    }
+    updateTask(activeTask.id, (t) => {
+      const exists = t.edges.some((e) => e.from === fromId && e.to === toId);
+      if (exists) return t;
+      return { ...t, edges: [...t.edges, { from: fromId, to: toId }] };
+    });
+    setLinkingFromNodeId(null);
+  }
+
+  function clearNodeEdges(nodeId: string) {
+    if (!activeTask) return;
+    updateTask(activeTask.id, (t) => ({
+      ...t,
+      edges: t.edges.filter((e) => e.from !== nodeId),
+    }));
+    setNodeMenu(null);
+  }
+
+  function deleteCanvasNode(nodeId: string) {
+    if (!activeTask) return;
+    const target = activeTask.nodes.find((n) => n.id === nodeId);
+    if (!target) return;
+    if (isChatTrigger(target) || isManagerNode(target)) {
+      setError("Tetikleyici ve Yönetici Ajan düğümleri silinemez.");
+      setNodeMenu(null);
+      return;
+    }
+    updateTask(activeTask.id, (t) => {
+      const nextNodes = t.nodes.filter((n) => n.id !== nodeId);
+      const nextEdges = t.edges.filter((e) => e.from !== nodeId && e.to !== nodeId);
+      const nextTabs = t.openTabs.filter((id) => id !== nodeId);
+      return {
+        ...t,
+        nodes: nextNodes,
+        edges: nextEdges,
+        openTabs: nextTabs,
+        selectedNodeId: t.selectedNodeId === nodeId ? (nextNodes[1]?.id ?? nextNodes[0]?.id ?? "") : t.selectedNodeId,
+        activeTab: t.activeTab === nodeId ? (nextTabs[nextTabs.length - 1] ?? nextNodes[1]?.id ?? "") : t.activeTab,
+      };
+    });
+    setNodeMenu(null);
+  }
+
+  function getLatestNodeOutput(node: GridNode): string {
+    const outs = node.messages.filter((m) => m.type === "output" && m.text.trim());
+    return outs.length > 0 ? outs[outs.length - 1].text : "";
+  }
+
+  async function runSingleCanvasNode(
+    nodeId: string,
+    promptOverride?: string,
+    explicitUpstream?: Array<{ name: string; role?: string; output: string }>,
+  ) {
+    if (!activeTask || runningTaskId || singleRunningNodeId) return;
+    const node = activeTask.nodes.find((n) => n.id === nodeId);
+    if (!node || isChatTrigger(node)) return;
+
+    const taskId = activeTask.id;
+    const incomingIds = activeTask.edges.filter((e) => e.to === nodeId).map((e) => e.from);
+    const upstreamOutputs =
+      explicitUpstream ??
+      incomingIds
+        .map((id) => activeTask.nodes.find((n) => n.id === id))
+        .filter((n): n is GridNode => Boolean(n))
+        .map((n) => ({ name: n.name, role: n.role, output: getLatestNodeOutput(n) }))
+        .filter((u) => u.output.trim().length > 0);
+
+    const promptText =
+      (promptOverride ?? singleRunPrompt).trim() ||
+      (upstreamOutputs.length > 0
+        ? `Bağlı üst ajanın (${upstreamOutputs.map((u) => u.name).join(", ")}) çıktısını kendi rolün (${node.role}) doğrultusunda incele, doğrula/test et ve somut sonuç raporu üret.`
+        : node.systemPrompt || `${node.name} rolüyle görevi yürüt.`);
+
+    const matchedOpt = modelOptions.find(
+      (o) => o.label === node.model || o.model === node.model,
+    );
+    const wantsAuto = !node.model || node.model.startsWith("Auto");
+
+    setError(null);
+    setSingleRunningNodeId(nodeId);
+    setNodeMenu(null);
+    if (!promptOverride) setSingleRunPrompt("");
+
+    const controller = new AbortController();
+    singleAbortRef.current = controller;
+
+    updateTask(taskId, (t) => ({
+      ...t,
+      selectedNodeId: nodeId,
+      openTabs: t.openTabs.includes(nodeId) ? t.openTabs : [...t.openTabs, nodeId],
+      activeTab: nodeId,
+      nodes: t.nodes.map((n) =>
+        n.id === nodeId
+          ? {
+              ...n,
+              status: "running",
+              messages: [
+                ...n.messages,
+                {
+                  from: upstreamOutputs.length > 0 ? upstreamOutputs.map((u) => u.name).join(", ") : "Kullanıcı",
+                  to: n.name,
+                  time: nowFull(),
+                  type: "input",
+                  text: promptText,
+                },
+                { from: n.name, to: "Canlı Akış", time: nowFull(), type: "output", text: "" },
+              ],
+              steps: [
+                ...n.steps,
+                {
+                  name: "Tekil Çalıştırma",
+                  tool: "node.run",
+                  duration: "…",
+                  status: "running",
+                  detail: promptText.slice(0, 90),
+                },
+              ],
+            }
+          : n,
+      ),
+    }));
+    setDrawerCollapsed(false);
+
+    try {
+      await runSingleNode(
+        {
+          nodeName: node.name,
+          role: node.role,
+          systemPrompt: node.systemPrompt,
+          agentId: node.agentId ?? null,
+          providerId: wantsAuto ? null : (matchedOpt?.providerId ?? null),
+          model: wantsAuto ? "auto" : (matchedOpt?.model ?? node.model),
+          prompt: promptText,
+          upstreamOutputs,
+          workspaceDir: workspaceDir.trim() || undefined,
+          projectId: activeTask.projectId ?? null,
+        },
+        (ev) => {
+          if (ev.type === "start") {
+            updateTask(taskId, (t) => ({
+              ...t,
+              nodes: t.nodes.map((n) =>
+                n.id === nodeId ? { ...n, model: ev.resolvedModel } : n,
+              ),
+            }));
+          } else if (ev.type === "delta") {
+            updateTask(taskId, (t) => ({
+              ...t,
+              nodes: t.nodes.map((n) => {
+                if (n.id !== nodeId) return n;
+                const msgs = [...n.messages];
+                const last = msgs[msgs.length - 1];
+                if (last && last.type === "output") {
+                  msgs[msgs.length - 1] = { ...last, text: last.text + ev.text };
+                }
+                return { ...n, messages: msgs };
+              }),
+            }));
+          } else if (ev.type === "done") {
+            const durText = `${(ev.latencyMs / 1000).toFixed(1)}s`;
+            updateTask(taskId, (t) => ({
+              ...t,
+              updatedAt: nowShort(),
+              nodes: t.nodes.map((n) => {
+                if (n.id !== nodeId) return n;
+                const msgs = [...n.messages];
+                const last = msgs[msgs.length - 1];
+                if (last && last.type === "output") {
+                  msgs[msgs.length - 1] = { ...last, text: ev.output };
+                }
+                const nextSteps = n.steps.map((s, idx) =>
+                  idx === n.steps.length - 1
+                    ? { ...s, duration: durText, status: "done" as NodeStatus }
+                    : s,
+                );
+                return {
+                  ...n,
+                  status: "done",
+                  duration: durText,
+                  model: ev.resolvedModel,
+                  messages: msgs,
+                  steps: nextSteps,
+                };
+              }),
+              chatMessages: [
+                ...t.chatMessages,
+                {
+                  sender: `${node.name} (Tekil)`,
+                  role: "agent",
+                  time: nowShort(),
+                  text: ev.output,
+                },
+              ],
+            }));
+          } else if (ev.type === "error") {
+            const durText = `${(ev.latencyMs / 1000).toFixed(1)}s`;
+            updateTask(taskId, (t) => ({
+              ...t,
+              nodes: t.nodes.map((n) =>
+                n.id === nodeId
+                  ? {
+                      ...n,
+                      status: "error",
+                      duration: durText,
+                      messages: [
+                        ...n.messages,
+                        { from: "Sistem", to: n.name, time: nowFull(), type: "output", text: `Hata: ${ev.message}` },
+                      ],
+                    }
+                  : n,
+              ),
+            }));
+          }
+        },
+        controller.signal,
+      );
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setError(err instanceof Error ? err.message : "Tekil ajan çalıştırılamadı.");
+      }
+    } finally {
+      singleAbortRef.current = null;
+      setSingleRunningNodeId(null);
+      await loadMeta().catch(() => undefined);
+    }
+  }
+
+  async function runFeedbackFixRound(sourceNodeId: string) {
+    if (!activeTask || runningTaskId || singleRunningNodeId) return;
+    const sourceNode = activeTask.nodes.find((n) => n.id === sourceNodeId);
+    if (!sourceNode) return;
+    const feedback = getLatestNodeOutput(sourceNode);
+    if (!feedback.trim()) {
+      setError("Geri bildirim göndermek için önce bu ajanı çalıştırın.");
+      return;
+    }
+    // Bağlı üst (veya hedef) kodlayıcı düğümü bul
+    const upstreamIds = activeTask.edges.filter((e) => e.to === sourceNodeId).map((e) => e.from);
+    const downstreamIds = activeTask.edges.filter((e) => e.from === sourceNodeId).map((e) => e.to);
+    const targetNode =
+      [...upstreamIds, ...downstreamIds]
+        .map((id) => activeTask.nodes.find((n) => n.id === id))
+        .find((n) => n && !isChatTrigger(n) && !isManagerNode(n)) ?? null;
+    if (!targetNode) {
+      setError("Düzeltme turu için bağlı bir çalışan ajan bulunamadı. Önce 🔗 ile bağlayın.");
+      return;
+    }
+    await runSingleCanvasNode(
+      targetNode.id,
+      `"${sourceNode.name}" (${sourceNode.role}) ajanından gelen test/inceleme sonuçlarını incele. Gerekli düzeltmeleri uygula (veya düzeltme önerisini netleştir) ve güncellenmiş çıktını sun.`,
+      [{ name: sourceNode.name, role: sourceNode.role, output: feedback }],
+    );
+  }
+
+  async function handleCreateProject() {
+    const name = newProjectName.trim();
+    if (!name) return;
+    setError(null);
+    try {
+      const res = await createProject({
+        name,
+        color: newProjectColor,
+        workspaceDir: workspaceDir.trim() || null,
+      });
+      setProjects((prev) => [res.project, ...prev]);
+      setNewProjectName("");
+      setCreatingProject(false);
+      if (activeTask && !activeTask.projectId) {
+        updateTask(activeTask.id, (t) => ({ ...t, projectId: res.project.id }));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Proje oluşturulamadı.");
+    }
+  }
+
+  async function handleDeleteProject(projectId: string) {
+    const proj = projects.find((p) => p.id === projectId);
+    if (!proj || !window.confirm(`"${proj.name}" projesi silinsin mi? (Altındaki sohbetler projesiz olarak korunur.)`)) {
+      return;
+    }
+    await deleteProject(projectId).catch(() => undefined);
+    setProjects((prev) => prev.filter((p) => p.id !== projectId));
+    setTasks((prev) =>
+      prev.map((t) => (t.projectId === projectId ? { ...t, projectId: null } : t)),
+    );
+  }
+
+  function assignTaskToProject(taskId: string, projectId: string | null) {
+    updateTask(taskId, (t) => ({ ...t, projectId }));
+    setSessionMenu(null);
+  }
+
+  async function openProjectDecisions(project: Project) {
+    try {
+      const res = await fetchProjectDecisions(project.id);
+      setDecisionsModal({ project: res.project, decisions: res.decisions });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Proje kararları yüklenemedi.");
+    }
+  }
+
+  async function handleAddManualDecision() {
+    if (!decisionsModal || !newDecisionSummary.trim()) return;
+    const res = await createProjectDecision(decisionsModal.project.id, {
+      title: newDecisionTitle.trim() || "Manuel Proje Kararı",
+      summary: newDecisionSummary.trim(),
+    });
+    setDecisionsModal((prev) =>
+      prev ? { ...prev, decisions: [res.decision, ...prev.decisions] } : null,
+    );
+    setNewDecisionTitle("");
+    setNewDecisionSummary("");
+    void loadMeta().catch(() => undefined);
+  }
+
+  async function handleDeleteDecision(decisionId: string) {
+    if (!decisionsModal) return;
+    await deleteProjectDecision(decisionsModal.project.id, decisionId).catch(() => undefined);
+    setDecisionsModal((prev) =>
+      prev ? { ...prev, decisions: prev.decisions.filter((d) => d.id !== decisionId) } : null,
+    );
+    void loadMeta().catch(() => undefined);
   }
 
   function updatePlannedStep(stepIndex: number, patch: Partial<PlannedStep>) {
@@ -864,9 +1783,14 @@ export function AgentGridStudio({
     }
   }
 
-  // Node drag on 10px snap grid
+  // Node drag on 10px snap grid (and click-to-connect in linking mode)
   function startNodeDrag(e: React.PointerEvent, nodeId: string) {
     if (e.button !== 0 || !activeTask) return;
+    if (linkingFromNodeId) {
+      e.stopPropagation();
+      connectNodes(linkingFromNodeId, nodeId);
+      return;
+    }
     const taskId = activeTask.id;
     const node = activeTask.nodes.find((n) => n.id === nodeId);
     if (!node) return;
@@ -892,6 +1816,13 @@ export function AgentGridStudio({
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       if (!moved) {
+        const clicked = activeTask.nodes.find((n) => n.id === nodeId);
+        if (clicked && isChatTrigger(clicked)) {
+          setShowChatPanel(true);
+          window.setTimeout(() => chatInputRef.current?.focus(), 30);
+          updateTask(taskId, (t) => ({ ...t, selectedNodeId: nodeId }));
+          return;
+        }
         updateTask(taskId, (t) => ({
           ...t,
           selectedNodeId: nodeId,
@@ -945,14 +1876,35 @@ export function AgentGridStudio({
       t.subtitle.toLowerCase().includes(searchQuery.toLowerCase().trim()),
   );
   const activeCount = tasks.filter((t) => t.status === "running").length;
-  const activeNode =
-    activeTask && activeTask.activeTab !== "chat"
-      ? activeTask.nodes.find((n) => n.id === activeTask.activeTab) ?? null
-      : null;
+  const activeNode = activeTask
+    ? (activeTask.nodes.find((n) => n.id === activeTask.activeTab && !isChatTrigger(n)) ??
+      activeTask.nodes.find((n) => n.id === activeTask.selectedNodeId && !isChatTrigger(n)) ??
+      activeTask.nodes.find((n) => !isChatTrigger(n)) ??
+      null)
+    : null;
   const activeStep =
     activeNode?.stepIndex !== undefined && activeTask?.plan
       ? activeTask.plan.steps[activeNode.stepIndex] ?? null
       : null;
+  const activeProject = activeTask?.projectId
+    ? projects.find((p) => p.id === activeTask.projectId) ?? null
+    : null;
+  const activeNodeHasPeer = Boolean(
+    activeTask &&
+      activeNode &&
+      !isChatTrigger(activeNode) &&
+      !isManagerNode(activeNode) &&
+      activeTask.edges.some(
+        (e) =>
+          (e.to === activeNode.id || e.from === activeNode.id) &&
+          activeTask.nodes.some(
+            (n) =>
+              n.id === (e.to === activeNode.id ? e.from : e.to) &&
+              !isChatTrigger(n) &&
+              !isManagerNode(n),
+          ),
+      ),
+  );
 
   return (
     <div className={isResizing ? "studio-root is-resizing" : "studio-root"}>
@@ -1009,6 +1961,25 @@ export function AgentGridStudio({
                   </option>
                 ))}
               </select>
+              <select
+                className="studio-select orchestrator-model-select"
+                value={activeTask?.orchestratorModelKey ?? "auto"}
+                disabled={Boolean(runningTaskId) || planning}
+                title="Orkestrasyon modeli"
+                onChange={(e) =>
+                  activeTask &&
+                  updateTask(activeTask.id, (t) => ({ ...t, orchestratorModelKey: e.target.value }))
+                }
+              >
+                <option value="auto">
+                  Auto · {resolveAutoManagerLabel(orchestratorSettings, modelOptions)}
+                </option>
+                {modelOptions.map((option) => (
+                  <option key={option.key} value={option.key}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
               <button
                 type="button"
                 className={paletteOpen ? "studio-btn active" : "studio-btn"}
@@ -1016,11 +1987,19 @@ export function AgentGridStudio({
               >
                 + Ajan Paleti
               </button>
+              <button
+                type="button"
+                className={showChatPanel ? "studio-btn active" : "studio-btn"}
+                title="Görev Sohbeti panelini aç / kapat"
+                onClick={() => setShowChatPanel((v) => !v)}
+              >
+                💬 Görev Sohbeti ({activeTask?.chatMessages.length ?? 0})
+              </button>
               {runningTaskId ? (
                 <button
                   type="button"
-                  className="studio-btn"
-                  onClick={() => abortRef.current?.abort()}
+                  className="studio-btn danger-btn"
+                  onClick={() => void handleStopRun()}
                 >
                   ■ Durdur
                 </button>
@@ -1060,36 +2039,189 @@ export function AgentGridStudio({
               />
             </div>
 
-            <div className="task-list">
-              {filteredTasks.map((t) => {
-                const isActive = !secondaryView && t.id === activeTask?.id;
-                return (
+            <div className="project-bar">
+              <span className="small muted" style={{ fontWeight: 600 }}>
+                Projeler &amp; Görevler
+              </span>
+              <button
+                type="button"
+                className="node-mini-btn"
+                onClick={() => setCreatingProject((v) => !v)}
+              >
+                {creatingProject ? "İptal" : "+ Proje"}
+              </button>
+            </div>
+
+            {creatingProject && (
+              <div className="project-create-box">
+                <input
+                  className="task-search"
+                  value={newProjectName}
+                  onChange={(e) => setNewProjectName(e.target.value)}
+                  placeholder="Proje adı (örn. Ödeme API)..."
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void handleCreateProject();
+                  }}
+                />
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                  <div style={{ display: "flex", gap: 5 }}>
+                    {PROJECT_COLORS.map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        aria-label={`Renk ${c}`}
+                        onClick={() => setNewProjectColor(c)}
+                        style={{
+                          width: 16,
+                          height: 16,
+                          borderRadius: 4,
+                          border: newProjectColor === c ? "2px solid #ffffff" : "1px solid #334155",
+                          background: c,
+                          cursor: "pointer",
+                        }}
+                      />
+                    ))}
+                  </div>
                   <button
-                    key={t.id}
                     type="button"
-                    className={isActive ? "task-item active" : "task-item"}
-                    onClick={() => {
-                      setActiveTaskId(t.id);
-                      onChangeSecondaryView(null);
-                    }}
+                    className="studio-btn primary"
+                    style={{ padding: "3px 9px", fontSize: 11 }}
+                    disabled={!newProjectName.trim()}
+                    onClick={() => void handleCreateProject()}
                   >
-                    <div className="task-item-top">
-                      <div className="task-item-title-wrap">
-                        <span className={`status-dot ${t.status}`} title={statusLabel(t.status)} />
-                        <span className="task-item-title">{t.title}</span>
-                      </div>
-                      <span className="task-item-time">{t.updatedAt}</span>
-                    </div>
-                    <p className="task-item-sub">{t.subtitle}</p>
-                    <div className="task-item-meta">
-                      <span>
-                        {t.nodes.length} ajan • {t.chatMessages.length} mesaj
-                      </span>
-                      <span className="pill-tag">{statusLabel(t.status)}</span>
-                    </div>
+                    Oluştur
                   </button>
+                </div>
+              </div>
+            )}
+
+            <div className="task-list">
+              {projects.map((proj) => {
+                const projTasks = filteredTasks.filter((t) => t.projectId === proj.id);
+                const collapsed = Boolean(collapsedProjects[proj.id]);
+                return (
+                  <div key={proj.id} className="project-group">
+                    <div
+                      className="project-flag-head"
+                      onClick={() =>
+                        setCollapsedProjects((prev) => ({ ...prev, [proj.id]: !prev[proj.id] }))
+                      }
+                    >
+                      <div className="project-flag-left">
+                        <span className="project-flag-dot" style={{ background: proj.color }} />
+                        <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {proj.name}
+                        </strong>
+                        <span className="muted" style={{ fontSize: 10 }}>({projTasks.length})</span>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                        <button
+                          type="button"
+                          className="project-flag-badge"
+                          title="Proje karar hafızasını görüntüle"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void openProjectDecisions(proj);
+                          }}
+                        >
+                          {proj.decisionCount} karar
+                        </button>
+                        <button
+                          type="button"
+                          className="node-mini-btn"
+                          title="Projeyi sil"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleDeleteProject(proj.id);
+                          }}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </div>
+                    {!collapsed &&
+                      projTasks.map((t) => {
+                        const isActive = !secondaryView && t.id === activeTask?.id;
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            className={isActive ? "task-item active" : "task-item"}
+                            onClick={() => openSession(t.id)}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setSessionMenu({ x: e.clientX, y: e.clientY, taskId: t.id });
+                            }}
+                          >
+                            <div className="task-item-top">
+                              <div className="task-item-title-wrap">
+                                <span className={`status-dot ${t.status}`} title={statusLabel(t.status)} />
+                                <span className="task-item-title">{t.title}</span>
+                              </div>
+                              <span className="task-item-time">{t.updatedAt}</span>
+                            </div>
+                            <p className="task-item-sub">{t.subtitle}</p>
+                            <div className="task-item-meta">
+                              <span>
+                                {t.nodes.length} ajan • {t.chatMessages.length} mesaj
+                              </span>
+                              <span className="pill-tag">{statusLabel(t.status)}</span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                  </div>
                 );
               })}
+
+              {(() => {
+                const ungrouped = filteredTasks.filter(
+                  (t) => !t.projectId || !projects.some((p) => p.id === t.projectId),
+                );
+                if (ungrouped.length === 0) return null;
+                return (
+                  <div className="project-group">
+                    {projects.length > 0 && (
+                      <div className="small muted" style={{ padding: "4px 6px", fontSize: 10.5 }}>
+                        Projesiz Görevler ({ungrouped.length})
+                      </div>
+                    )}
+                    {ungrouped.map((t) => {
+                      const isActive = !secondaryView && t.id === activeTask?.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          className={isActive ? "task-item active" : "task-item"}
+                          onClick={() => openSession(t.id)}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setSessionMenu({ x: e.clientX, y: e.clientY, taskId: t.id });
+                          }}
+                        >
+                          <div className="task-item-top">
+                            <div className="task-item-title-wrap">
+                              <span className={`status-dot ${t.status}`} title={statusLabel(t.status)} />
+                              <span className="task-item-title">{t.title}</span>
+                            </div>
+                            <span className="task-item-time">{t.updatedAt}</span>
+                          </div>
+                          <p className="task-item-sub">{t.subtitle}</p>
+                          <div className="task-item-meta">
+                            <span>
+                              {t.nodes.length} ajan • {t.chatMessages.length} mesaj
+                            </span>
+                            <span className="pill-tag">{statusLabel(t.status)}</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+
               {filteredTasks.length === 0 && (
                 <div className="small muted" style={{ textAlign: "center", padding: 14 }}>
                   Eşleşen görev bulunamadı.
@@ -1250,13 +2382,28 @@ export function AgentGridStudio({
         ) : secondaryView ? (
           <div className="secondary-panel-wrap">{renderSecondaryPanel()}</div>
         ) : (
-          <div ref={workspaceRef} className="main-workspace">
+          <div className="studio-workspace-split">
+          <div ref={workspaceRef} className="studio-center-col">
             {/* TOP: CANVAS AREA */}
             <div className="canvas-area">
+              {linkingFromNodeId && (
+                <div className="canvas-link-banner">
+                  <span>
+                    🔗 Bağlantı modu: Hedef ajana tıklayın
+                  </span>
+                  <button
+                    type="button"
+                    className="node-mini-btn"
+                    onClick={() => setLinkingFromNodeId(null)}
+                  >
+                    İptal (Esc)
+                  </button>
+                </div>
+              )}
               {paletteOpen && (
                 <div className="node-palette">
                   <div className="palette-head">
-                    <span>Ajan Ekle</span>
+                    <span>Ajan Paleti ({agents.length})</span>
                     <button
                       type="button"
                       className="icon-btn"
@@ -1265,22 +2412,35 @@ export function AgentGridStudio({
                       ×
                     </button>
                   </div>
-                  {PALETTE_PRESETS.map((p) => (
+                  {agents.map((ag, idx) => (
                     <button
-                      key={p.name}
+                      key={ag.id}
                       type="button"
                       className="palette-btn"
-                      onClick={() => addAgentFromPalette(p)}
+                      onClick={() => addAgentFromPalette(ag, idx)}
                     >
-                      <span className="node-color-dot" style={{ background: p.color }} />
-                      <div>
-                        <div style={{ fontSize: 12, fontWeight: 600 }}>{p.name}</div>
-                        <div style={{ fontSize: 11, color: "#8b9bb4" }}>{p.role}</div>
+                      <span className="node-color-dot" style={{ background: colorForAgent(ag.id, idx) }} />
+                      <div style={{ minWidth: 0, textAlign: "left" }}>
+                        <div style={{ fontSize: 12, fontWeight: 600 }}>{ag.name}</div>
+                        <div style={{ fontSize: 11, color: "#8b9bb4" }}>
+                          {ag.role} · {ag.model ?? "Auto"}
+                        </div>
                       </div>
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    className="studio-btn"
+                    style={{ marginTop: 6, width: "100%", fontSize: 11 }}
+                    onClick={() => {
+                      setPaletteOpen(false);
+                      onChangeSecondaryView("agents");
+                    }}
+                  >
+                    ⚙ Ajanları ve Kuralları Yönet
+                  </button>
                   <div className="palette-tip">
-                    Düğümleri sürükleyerek konumlandırın, tıklayarak alt sekmede açın.
+                    Sağ tıkla: tekil çalıştır, bağla, düzeltme turu veya sil.
                   </div>
                 </div>
               )}
@@ -1326,21 +2486,71 @@ export function AgentGridStudio({
                   {(activeTask?.nodes ?? []).map((node) => {
                     const isSelected = activeTask?.selectedNodeId === node.id;
                     const isOpen = activeTask?.openTabs.includes(node.id);
+                    const isLinkSource = linkingFromNodeId === node.id;
+                    const isLinkTarget = Boolean(linkingFromNodeId && linkingFromNodeId !== node.id);
                     return (
                       <div
                         key={node.id}
-                        className={`node-card ${isSelected ? "selected" : ""} ${
-                          node.status === "running" ? "running" : ""
+                        className={`node-card grid-node ${isSelected ? "selected" : ""} ${
+                          isLinkSource ? "linking-source" : isLinkTarget ? "linking-target" : ""
+                        } ${
+                          node.status === "running"
+                            ? "running"
+                            : node.status === "waiting"
+                              ? "waiting"
+                              : node.status === "stopped"
+                                ? "stopped"
+                                : ""
                         }`}
                         style={{ left: node.x, top: node.y }}
                         onPointerDown={(e) => startNodeDrag(e, node.id)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setNodeMenu({ x: e.clientX, y: e.clientY, nodeId: node.id });
+                        }}
                       >
                         <div className="node-head">
                           <div className="node-title-wrap">
                             <span className="node-color-dot" style={{ background: node.color }} />
                             <span className="node-name">{node.name}</span>
                           </div>
-                          <span className={`status-dot ${node.status}`} title={statusLabel(node.status)} />
+                          <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                            {!isChatTrigger(node) && (
+                              <button
+                                type="button"
+                                className="node-mini-btn"
+                                title="Başka ajana bağla"
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setLinkingFromNodeId((cur) => (cur === node.id ? null : node.id));
+                                }}
+                              >
+                                🔗
+                              </button>
+                            )}
+                            {node.status === "running" &&
+                              node.stepIndex !== undefined &&
+                              activeRunId && (
+                                <button
+                                  type="button"
+                                  className="node-stop-btn"
+                                  title="Bu ajanı durdur"
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleStopStep(node.stepIndex!);
+                                  }}
+                                >
+                                  ■
+                                </button>
+                              )}
+                            <span
+                              className={`status-dot ${node.status}`}
+                              title={statusLabel(node.status)}
+                            />
+                          </div>
                         </div>
                         <div className="node-mid">
                           <span>{node.role}</span>
@@ -1350,8 +2560,8 @@ export function AgentGridStudio({
                           <span className="node-model" title={node.model}>
                             {node.model}
                           </span>
-                          <span className={isOpen ? "node-open-hint open" : "node-open-hint"}>
-                            {isOpen ? "Açık" : "Sekme →"}
+                          <span className={isOpen || isChatTrigger(node) ? "node-open-hint open" : "node-open-hint"}>
+                            {isChatTrigger(node) ? "Sohbet →" : isOpen ? "Açık" : "Sekme →"}
                           </span>
                         </div>
                       </div>
@@ -1379,32 +2589,20 @@ export function AgentGridStudio({
               <div className="resize-pill" />
             </div>
 
-            {/* BOTTOM RESIZABLE TABBED DRAWER */}
+            {/* BOTTOM RESIZABLE AGENT INSPECTOR DRAWER */}
             <section
               className="bottom-drawer"
               style={{ height: drawerCollapsed ? 38 : drawerHeight }}
             >
               <div className="drawer-tabbar">
                 <div className="drawer-tabs">
-                  <button
-                    type="button"
-                    className={activeTask?.activeTab === "chat" ? "drawer-tab active" : "drawer-tab"}
-                    onClick={() => {
-                      if (!activeTask) return;
-                      updateTask(activeTask.id, (t) => ({ ...t, activeTab: "chat" }));
-                      setDrawerCollapsed(false);
-                    }}
-                  >
-                    💬 Görev Sohbeti ({activeTask?.chatMessages.length ?? 0})
-                  </button>
-
                   {(activeTask?.openTabs ?? []).map((id) => {
                     const node = activeTask?.nodes.find((n) => n.id === id);
-                    if (!node || !activeTask) return null;
+                    if (!node || !activeTask || isChatTrigger(node)) return null;
                     return (
                       <div
                         key={id}
-                        className={activeTask.activeTab === id ? "drawer-tab active" : "drawer-tab"}
+                        className={activeNode?.id === id ? "drawer-tab active" : "drawer-tab"}
                         onClick={() => {
                           updateTask(activeTask.id, (t) => ({
                             ...t,
@@ -1429,7 +2627,7 @@ export function AgentGridStudio({
                                 openTabs: nextTabs,
                                 activeTab:
                                   t.activeTab === id
-                                    ? nextTabs[nextTabs.length - 1] ?? "chat"
+                                    ? nextTabs[nextTabs.length - 1] ?? ""
                                     : t.activeTab,
                               };
                             });
@@ -1440,6 +2638,11 @@ export function AgentGridStudio({
                       </div>
                     );
                   })}
+                  {(activeTask?.openTabs ?? []).length === 0 && (
+                    <span className="small muted" style={{ padding: "0 10px", alignSelf: "center" }}>
+                      Ajan incelemek için gridde bir düğüme tıklayın
+                    </span>
+                  )}
                 </div>
 
                 <div className="drawer-size-controls">
@@ -1464,61 +2667,7 @@ export function AgentGridStudio({
               </div>
 
               {!drawerCollapsed && activeTask && (
-                activeTask.activeTab === "chat" ? (
-                  <>
-                    <div className="task-chat-messages">
-                      {activeTask.chatMessages.map((m, idx) => (
-                        <div key={idx} className={`chat-row ${m.role}`}>
-                          <div className={`chat-bubble ${m.role}`}>
-                            <div className="chat-bubble-meta">
-                              <strong>{m.sender}</strong>
-                              <span>{m.time}</span>
-                            </div>
-                            <div style={{ whiteSpace: "pre-wrap" }}>{m.text}</div>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                    <form
-                      className="chat-composer-bar"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void runActiveTask();
-                      }}
-                    >
-                      <input
-                        className="chat-composer-input"
-                        value={chatInput}
-                        onChange={(e) => setChatInput(e.target.value)}
-                        placeholder="Bu görevdeki ajanlara yeni talimat yazın..."
-                        disabled={Boolean(runningTaskId)}
-                      />
-                      <input
-                        className="studio-select"
-                        style={{ width: 170 }}
-                        value={workspaceDir}
-                        onChange={(e) => onWorkspaceChange(e.target.value)}
-                        title="Çalışma klasörü"
-                        disabled={Boolean(runningTaskId)}
-                      />
-                      <button
-                        type="button"
-                        className="studio-btn"
-                        disabled={!chatInput.trim() || planning || Boolean(runningTaskId)}
-                        onClick={() => void planActiveTask(chatInput)}
-                      >
-                        {planning ? "Planlanıyor…" : "Planla"}
-                      </button>
-                      <button
-                        type="submit"
-                        className="studio-btn primary"
-                        disabled={(!chatInput.trim() && !activeTask.plan) || Boolean(runningTaskId)}
-                      >
-                        Gönder &amp; Çalıştır
-                      </button>
-                    </form>
-                  </>
-                ) : activeNode ? (
+                activeNode ? (
                   <>
                     <div className="inspector-subbar">
                       <div className="node-title-wrap">
@@ -1527,9 +2676,31 @@ export function AgentGridStudio({
                         <span className="small muted">• {activeNode.model}</span>
                         <span className={`status-dot ${activeNode.status}`} />
                         <span className="small muted">{statusLabel(activeNode.status)}</span>
+                        {activeNode.status === "running" &&
+                          activeNode.stepIndex !== undefined &&
+                          activeRunId && (
+                            <button
+                              type="button"
+                              className="studio-btn danger-btn"
+                              style={{ padding: "2px 8px", fontSize: 11 }}
+                              onClick={() => void handleStopStep(activeNode.stepIndex!)}
+                            >
+                              ■ Ajanı Durdur
+                            </button>
+                          )}
+                        {singleRunningNodeId === activeNode.id && (
+                          <button
+                            type="button"
+                            className="studio-btn danger-btn"
+                            style={{ padding: "2px 8px", fontSize: 11 }}
+                            onClick={() => singleAbortRef.current?.abort()}
+                          >
+                            ■ Durdur
+                          </button>
+                        )}
                       </div>
                       <div className="subtab-group">
-                        {(["messages", "steps", "json"] as const).map((sub) => (
+                        {(["messages", "details", "steps", "json"] as const).map((sub) => (
                           <button
                             key={sub}
                             type="button"
@@ -1540,21 +2711,149 @@ export function AgentGridStudio({
                           >
                             {sub === "messages"
                               ? `Mesajlar (${activeNode.messages.length})`
-                              : sub === "steps"
-                                ? `İşlemler (${activeNode.steps.length})`
-                                : "JSON"}
+                              : sub === "details"
+                                ? "Detay"
+                                : sub === "steps"
+                                  ? `İşlemler (${activeNode.steps.length})`
+                                  : "JSON"}
                           </button>
                         ))}
                       </div>
                     </div>
 
+                    {!isChatTrigger(activeNode) && !isManagerNode(activeNode) && (
+                      <div className="single-run-bar">
+                        <input
+                          className="single-run-input"
+                          value={singleRunPrompt}
+                          onChange={(e) => setSingleRunPrompt(e.target.value)}
+                          placeholder="Tekil çalıştırma talimatı (boş bırakılırsa bağlı üst ajanın çıktısını işler)..."
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void runSingleCanvasNode(activeNode.id);
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="studio-btn primary"
+                          style={{ padding: "4px 10px", fontSize: 11 }}
+                          disabled={Boolean(runningTaskId) || Boolean(singleRunningNodeId)}
+                          onClick={() => void runSingleCanvasNode(activeNode.id)}
+                        >
+                          {singleRunningNodeId === activeNode.id ? "Çalışıyor…" : "▶ Tekil Çalıştır"}
+                        </button>
+                        {activeNodeHasPeer && getLatestNodeOutput(activeNode) && (
+                          <button
+                            type="button"
+                            className="studio-btn"
+                            style={{ padding: "4px 10px", fontSize: 11 }}
+                            disabled={Boolean(runningTaskId) || Boolean(singleRunningNodeId)}
+                            title="Bu ajanın bulgularını bağlı ajana gönderip düzeltme turu başlat"
+                            onClick={() => void runFeedbackFixRound(activeNode.id)}
+                          >
+                            ↻ Bağlı Ajana Düzeltme Turu
+                          </button>
+                        )}
+                      </div>
+                    )}
+
                     <div className="inspector-body">
-                      {activeTask.detailSubTab === "messages" ? (
-                        <>
+                      {activeTask.detailSubTab === "details" ? (
+                        <div className="agent-details">
+                          <div className="step-row-card" style={{ flexDirection: "column", gap: 8 }}>
+                            <span className="small muted" style={{ fontWeight: 600 }}>
+                              Ajan ayarları
+                            </span>
+                            <label className="small">
+                              Ad
+                              <input
+                                value={activeNode.name}
+                                disabled={Boolean(runningTaskId)}
+                                onChange={(e) =>
+                                  updateTask(activeTask.id, (t) => ({
+                                    ...t,
+                                    nodes: t.nodes.map((n) =>
+                                      n.id === activeNode.id ? { ...n, name: e.target.value } : n,
+                                    ),
+                                  }))
+                                }
+                              />
+                            </label>
+                            <label className="small">
+                              Rol
+                              <input
+                                value={activeNode.role}
+                                disabled={Boolean(runningTaskId)}
+                                onChange={(e) =>
+                                  updateTask(activeTask.id, (t) => ({
+                                    ...t,
+                                    nodes: t.nodes.map((n) =>
+                                      n.id === activeNode.id ? { ...n, role: e.target.value } : n,
+                                    ),
+                                  }))
+                                }
+                              />
+                            </label>
+                            <label className="small">
+                              Sistem talimatı
+                              <textarea
+                                rows={4}
+                                value={activeNode.systemPrompt}
+                                disabled={Boolean(runningTaskId)}
+                                onChange={(e) =>
+                                  updateTask(activeTask.id, (t) => ({
+                                    ...t,
+                                    nodes: t.nodes.map((n) =>
+                                      n.id === activeNode.id ? { ...n, systemPrompt: e.target.value } : n,
+                                    ),
+                                  }))
+                                }
+                              />
+                            </label>
+                          </div>
+
+                          {isManagerNode(activeNode) && (
+                            <div className="step-row-card" style={{ flexDirection: "column", gap: 8 }}>
+                              <span className="small muted" style={{ fontWeight: 600 }}>
+                                Yönetici ajan modeli
+                              </span>
+                              <p className="small muted">
+                                Kullanıcı buradan güncelleyebilir. Sonraki plan bu modele göre üretilir.
+                              </p>
+                              <select
+                                className="studio-select"
+                                value={activeTask.orchestratorModelKey}
+                                disabled={Boolean(runningTaskId) || planning}
+                                onChange={(e) => {
+                                  const key = e.target.value;
+                                  const label =
+                                    key === "auto"
+                                      ? `Auto · ${resolveAutoManagerLabel(orchestratorSettings, modelOptions)}`
+                                      : (modelOptions.find((o) => o.key === key)?.label ?? key);
+                                  updateTask(activeTask.id, (t) => ({
+                                    ...t,
+                                    orchestratorModelKey: key,
+                                    nodes: t.nodes.map((n) =>
+                                      n.id === activeNode.id ? { ...n, model: label } : n,
+                                    ),
+                                  }));
+                                }}
+                              >
+                                <option value="auto">
+                                  Auto · {resolveAutoManagerLabel(orchestratorSettings, modelOptions)}
+                                </option>
+                                {modelOptions.map((option) => (
+                                  <option key={option.key} value={option.key}>
+                                    {option.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+
                           {activeStep && activeNode.stepIndex !== undefined && (
                             <div className="override-box">
                               <span className="small muted">
-                                <strong>Müdahale Et:</strong>
+                                <strong>Model ve hedef:</strong>
                               </span>
                               <select
                                 className="studio-select"
@@ -1606,15 +2905,26 @@ export function AgentGridStudio({
                                     {tool?.models && tool.models.length > 0 && (
                                       <select
                                         className="studio-select"
-                                        value={activeStep.model ?? ""}
-                                        disabled={Boolean(runningTaskId)}
-                                        onChange={(e) =>
-                                          updatePlannedStep(activeNode.stepIndex!, {
-                                            model: e.target.value,
-                                            targetLabel: `${tool.name} · ${e.target.value}`,
-                                          })
+                                        value={
+                                          !activeStep.model || activeStep.model === "auto"
+                                            ? "auto"
+                                            : activeStep.model
                                         }
+                                        disabled={Boolean(runningTaskId)}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          updatePlannedStep(activeNode.stepIndex!, {
+                                            model: val === "auto" ? null : val,
+                                            targetLabel:
+                                              val === "auto"
+                                                ? `${tool.name} · Auto`
+                                                : `${tool.name} · ${val}`,
+                                          });
+                                        }}
                                       >
+                                        <option value="auto">
+                                          Auto · {tool.models[0]}
+                                        </option>
                                         {tool.models.map((m) => (
                                           <option key={m} value={m}>
                                             {m}
@@ -1626,35 +2936,89 @@ export function AgentGridStudio({
                                 );
                               })()}
                               {activeStep.targetType === "agent" && (
-                                <select
-                                  className="studio-select"
-                                  value={activeStep.targetId}
-                                  disabled={Boolean(runningTaskId)}
-                                  onChange={(e) => {
-                                    const ag = agents.find((a) => a.id === e.target.value);
-                                    updatePlannedStep(activeNode.stepIndex!, {
-                                      targetId: e.target.value,
-                                      targetLabel: `${ag?.name ?? e.target.value} · ${activeStep.model ?? ""}`,
-                                    });
-                                  }}
-                                >
-                                  {agents.map((a) => (
-                                    <option key={a.id} value={a.id}>
-                                      {a.name} · {a.role}
+                                <>
+                                  <select
+                                    className="studio-select"
+                                    value={activeStep.targetId}
+                                    disabled={Boolean(runningTaskId)}
+                                    onChange={(e) => {
+                                      const ag = agents.find((a) => a.id === e.target.value);
+                                      updatePlannedStep(activeNode.stepIndex!, {
+                                        targetId: e.target.value,
+                                        providerId: ag?.providerId ?? activeStep.providerId,
+                                        model: ag?.model ?? activeStep.model,
+                                        targetLabel: `${ag?.name ?? e.target.value} · ${ag?.model ?? activeStep.model ?? "Auto"}`,
+                                      });
+                                    }}
+                                  >
+                                    {agents.map((a) => (
+                                      <option key={a.id} value={a.id}>
+                                        {a.name} · {a.role}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <select
+                                    className="studio-select"
+                                    value={
+                                      activeStep.providerId &&
+                                      activeStep.model &&
+                                      activeStep.model !== "auto"
+                                        ? `${activeStep.providerId}|${activeStep.model}`
+                                        : "auto"
+                                    }
+                                    disabled={Boolean(runningTaskId) || modelOptions.length === 0}
+                                    onChange={(e) => {
+                                      const ag = agents.find((a) => a.id === activeStep.targetId);
+                                      if (e.target.value === "auto") {
+                                        updatePlannedStep(activeNode.stepIndex!, {
+                                          providerId: null,
+                                          model: null,
+                                          targetLabel: `${ag?.name ?? activeStep.targetId} · Auto`,
+                                        });
+                                        return;
+                                      }
+                                      const opt = modelOptions.find((o) => o.key === e.target.value);
+                                      if (!opt) return;
+                                      updatePlannedStep(activeNode.stepIndex!, {
+                                        providerId: opt.providerId,
+                                        model: opt.model,
+                                        targetLabel: `${ag?.name ?? activeStep.targetId} · ${opt.model}`,
+                                      });
+                                    }}
+                                  >
+                                    <option value="auto">
+                                      Auto · {resolveAutoManagerLabel(orchestratorSettings, modelOptions)}
                                     </option>
-                                  ))}
-                                </select>
+                                    {modelOptions.map((o) => (
+                                      <option key={o.key} value={o.key}>
+                                        {o.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </>
                               )}
                               {activeStep.targetType === "model" && (
                                 <select
                                   className="studio-select"
                                   value={
-                                    activeStep.providerId && activeStep.model
+                                    activeStep.providerId &&
+                                    activeStep.model &&
+                                    activeStep.model !== "auto" &&
+                                    activeStep.targetId !== "auto"
                                       ? `${activeStep.providerId}|${activeStep.model}`
-                                      : ""
+                                      : "auto"
                                   }
                                   disabled={Boolean(runningTaskId)}
                                   onChange={(e) => {
+                                    if (e.target.value === "auto") {
+                                      updatePlannedStep(activeNode.stepIndex!, {
+                                        targetId: "auto",
+                                        providerId: null,
+                                        model: null,
+                                        targetLabel: `Auto · ${resolveAutoManagerLabel(orchestratorSettings, modelOptions)}`,
+                                      });
+                                      return;
+                                    }
                                     const opt = modelOptions.find((o) => o.key === e.target.value);
                                     if (opt) {
                                       updatePlannedStep(activeNode.stepIndex!, {
@@ -1666,6 +3030,9 @@ export function AgentGridStudio({
                                     }
                                   }}
                                 >
+                                  <option value="auto">
+                                    Auto · {resolveAutoManagerLabel(orchestratorSettings, modelOptions)}
+                                  </option>
                                   {modelOptions.map((o) => (
                                     <option key={o.key} value={o.key}>
                                       {o.label}
@@ -1676,14 +3043,58 @@ export function AgentGridStudio({
                             </div>
                           )}
 
-                          <div className="step-row-card" style={{ flexDirection: "column", gap: 4 }}>
-                            <span className="small muted" style={{ fontWeight: 600 }}>
-                              Sistem Talimatı
-                            </span>
-                            <span className="small">{activeNode.systemPrompt}</span>
-                          </div>
-
-                          {activeNode.messages.map((m, idx) => (
+                          {!isManagerNode(activeNode) && activeNode.stepIndex === undefined && (
+                            <div className="step-row-card" style={{ flexDirection: "column", gap: 8 }}>
+                              <span className="small muted" style={{ fontWeight: 600 }}>
+                                Model
+                              </span>
+                              <select
+                                className="studio-select"
+                                value={
+                                  activeNode.model.startsWith("Auto")
+                                    ? "auto"
+                                    : (modelOptions.find((o) => o.label === activeNode.model)?.key ??
+                                      activeNode.model)
+                                }
+                                disabled={Boolean(runningTaskId)}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  const nextModel =
+                                    val === "auto"
+                                      ? `Auto · ${resolveAutoManagerLabel(orchestratorSettings, modelOptions)}`
+                                      : (modelOptions.find((o) => o.key === val)?.label ?? val);
+                                  updateTask(activeTask.id, (t) => ({
+                                    ...t,
+                                    nodes: t.nodes.map((n) =>
+                                      n.id === activeNode.id ? { ...n, model: nextModel } : n,
+                                    ),
+                                  }));
+                                }}
+                              >
+                                <option value="auto">
+                                  Auto · {resolveAutoManagerLabel(orchestratorSettings, modelOptions)}
+                                </option>
+                                {!activeNode.model.startsWith("Auto") &&
+                                  !modelOptions.some((o) => o.label === activeNode.model) && (
+                                    <option value={activeNode.model}>{activeNode.model}</option>
+                                  )}
+                                {modelOptions.map((o) => (
+                                  <option key={o.key} value={o.key}>
+                                    {o.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                        </div>
+                      ) : activeTask.detailSubTab === "messages" ? (
+                        <>
+                          {activeNode.messages.length === 0 ? (
+                            <div className="small muted" style={{ textAlign: "center", padding: 16 }}>
+                              Bu ajan için henüz mesaj yok.
+                            </div>
+                          ) : (
+                            activeNode.messages.map((m, idx) => (
                             <div key={idx} className={`msg-card ${m.type}`}>
                               <div className="msg-meta">
                                 <span>
@@ -1702,7 +3113,8 @@ export function AgentGridStudio({
                               </div>
                               <p className="msg-text">{m.text || "…"}</p>
                             </div>
-                          ))}
+                            ))
+                          )}
 
                           {activeNode.evaluation && (
                             <div className="row-actions">
@@ -1776,8 +3188,328 @@ export function AgentGridStudio({
               )}
             </section>
           </div>
+
+          {/* DEDICATED RIGHT-HAND GÖREV SOHBETİ PANEL */}
+          {showChatPanel && activeTask && (
+            <aside className="task-chat-panel">
+              <div className="task-chat-panel-head">
+                <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                  <strong className="small">💬 Görev Sohbeti</strong>
+                  <span className="pill-tag">{activeTask.chatMessages.length}</span>
+                  {activeProject && (
+                    <button
+                      type="button"
+                      className="project-flag-badge"
+                      title="Proje karar hafızasını aç"
+                      onClick={() => void openProjectDecisions(activeProject)}
+                      style={{ borderColor: activeProject.color }}
+                    >
+                      🏷 {activeProject.name}
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="Paneli Gizle"
+                  onClick={() => setShowChatPanel(false)}
+                >
+                  ×
+                </button>
+              </div>
+
+              <div className="task-chat-messages">
+                {activeTask.chatMessages.map((m, idx) => (
+                  <div key={idx} className={`chat-row ${m.role}`}>
+                    <div className={`chat-bubble ${m.role}`}>
+                      <div className="chat-bubble-meta">
+                        <strong>{m.sender}</strong>
+                        <span>{m.time}</span>
+                      </div>
+                      <div style={{ whiteSpace: "pre-wrap" }}>{m.text}</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <form
+                className="task-chat-panel-composer"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void runActiveTask();
+                }}
+              >
+                <input
+                  ref={chatInputRef}
+                  className="chat-composer-input"
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  placeholder={
+                    runningTaskId === activeTask.id
+                      ? "Çalışan akışa müdahale / yeni yönlendirme yazın..."
+                      : activeTask.status === "stopped"
+                        ? "Yönetici ajanın değerlendirip devam etmesi için yönlendirme yazın..."
+                        : "Bu görevdeki ajanlara yeni talimat yazın..."
+                  }
+                />
+                <div className="task-chat-panel-composer-row">
+                  <WorkspacePicker
+                    compact
+                    value={workspaceDir}
+                    disabled={Boolean(runningTaskId)}
+                    onChange={onWorkspaceChange}
+                  />
+                </div>
+                <div className="task-chat-panel-composer-row" style={{ justifyContent: "flex-end" }}>
+                  <button
+                    type="button"
+                    className="studio-btn"
+                    disabled={!chatInput.trim() || planning || Boolean(runningTaskId)}
+                    onClick={() => void planActiveTask(chatInput)}
+                  >
+                    {planning ? "Planlanıyor…" : "Planla"}
+                  </button>
+                  {runningTaskId === activeTask.id ? (
+                    <button
+                      type="submit"
+                      className="studio-btn primary"
+                      disabled={!chatInput.trim()}
+                    >
+                      Müdahale Et
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      className="studio-btn primary"
+                      disabled={(!chatInput.trim() && !activeTask.plan) || Boolean(runningTaskId)}
+                    >
+                      {activeTask.status === "stopped" && chatInput.trim()
+                        ? "Yöneticiyle Devam Et"
+                        : "Gönder & Çalıştır"}
+                    </button>
+                  )}
+                </div>
+              </form>
+            </aside>
+          )}
+          </div>
         )}
       </div>
+      {sessionMenu && (
+        <div
+          className="session-context-menu"
+          style={{ left: sessionMenu.x, top: sessionMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <button type="button" onClick={() => openSession(sessionMenu.taskId)}>
+            Aç
+          </button>
+          <button type="button" onClick={() => renameSession(sessionMenu.taskId)}>
+            Yeniden adlandır
+          </button>
+          {projects.length > 0 && (
+            <>
+              <div className="context-menu-divider" />
+              <div className="context-menu-label">Proje Bayrağı</div>
+              <button
+                type="button"
+                onClick={() => assignTaskToProject(sessionMenu.taskId, null)}
+              >
+                Projesiz
+              </button>
+              {projects.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => assignTaskToProject(sessionMenu.taskId, p.id)}
+                >
+                  🏷 {p.name}
+                </button>
+              ))}
+            </>
+          )}
+          <div className="context-menu-divider" />
+          <button
+            type="button"
+            className="danger"
+            onClick={() => deleteSession(sessionMenu.taskId)}
+          >
+            Sil
+          </button>
+        </div>
+      )}
+
+      {nodeMenu && activeTask && (() => {
+        const menuNode = activeTask.nodes.find((n) => n.id === nodeMenu.nodeId);
+        if (!menuNode) return null;
+        const protectedNode = isChatTrigger(menuNode) || isManagerNode(menuNode);
+        const hasOutput = Boolean(getLatestNodeOutput(menuNode));
+        return (
+          <div
+            className="session-context-menu"
+            style={{ left: nodeMenu.x, top: nodeMenu.y }}
+            onClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            {!protectedNode && (
+              <button
+                type="button"
+                disabled={Boolean(runningTaskId) || Boolean(singleRunningNodeId)}
+                onClick={() => void runSingleCanvasNode(menuNode.id)}
+              >
+                ▶ Tekil Çalıştır
+              </button>
+            )}
+            {!isChatTrigger(menuNode) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setLinkingFromNodeId(menuNode.id);
+                  setNodeMenu(null);
+                }}
+              >
+                🔗 Başka Ajana Bağla
+              </button>
+            )}
+            {!protectedNode && hasOutput && (
+              <button
+                type="button"
+                disabled={Boolean(runningTaskId) || Boolean(singleRunningNodeId)}
+                onClick={() => {
+                  setNodeMenu(null);
+                  void runFeedbackFixRound(menuNode.id);
+                }}
+              >
+                ↻ Bağlı Ajana Düzeltme Turu
+              </button>
+            )}
+            {!isChatTrigger(menuNode) && (
+              <button type="button" onClick={() => clearNodeEdges(menuNode.id)}>
+                ✂ Çıkış Bağlantılarını Kaldır
+              </button>
+            )}
+            {!protectedNode && (
+              <>
+                <div className="context-menu-divider" />
+                <button
+                  type="button"
+                  className="danger"
+                  onClick={() => deleteCanvasNode(menuNode.id)}
+                >
+                  🗑 Ajanı Sil
+                </button>
+              </>
+            )}
+          </div>
+        );
+      })()}
+
+      {decisionsModal && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0,0,0,0.6)",
+            zIndex: 90,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 20,
+          }}
+          onClick={() => setDecisionsModal(null)}
+        >
+          <div
+            style={{
+              width: "min(640px, 95vw)",
+              maxHeight: "82vh",
+              background: "#131a28",
+              border: "1px solid #2b3a55",
+              borderRadius: 12,
+              padding: 16,
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+              overflow: "hidden",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span
+                  className="project-flag-dot"
+                  style={{ background: decisionsModal.project.color, width: 12, height: 12 }}
+                />
+                <strong style={{ fontSize: 15 }}>
+                  {decisionsModal.project.name} — Proje Karar Hafızası
+                </strong>
+              </div>
+              <button type="button" className="icon-btn" onClick={() => setDecisionsModal(null)}>
+                ×
+              </button>
+            </div>
+            <p className="small muted" style={{ margin: 0 }}>
+              Bu proje bayrağı altındaki tüm sohbetlerde ajanlar aşağıdaki kararları otomatik olarak görür ve dikkate alır.
+            </p>
+            <div style={{ display: "flex", gap: 6, flexDirection: "column" }}>
+              <input
+                className="single-run-input"
+                value={newDecisionTitle}
+                onChange={(e) => setNewDecisionTitle(e.target.value)}
+                placeholder="Karar başlığı (örn. Auth API sözleşmesi)..."
+              />
+              <div style={{ display: "flex", gap: 6 }}>
+                <input
+                  className="single-run-input"
+                  value={newDecisionSummary}
+                  onChange={(e) => setNewDecisionSummary(e.target.value)}
+                  placeholder="Proje kararı / kural özeti..."
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void handleAddManualDecision();
+                  }}
+                />
+                <button
+                  type="button"
+                  className="studio-btn primary"
+                  disabled={!newDecisionSummary.trim()}
+                  onClick={() => void handleAddManualDecision()}
+                >
+                  + Karar Ekle
+                </button>
+              </div>
+            </div>
+            <div style={{ overflowY: "auto", display: "flex", flexDirection: "column", gap: 8 }}>
+              {decisionsModal.decisions.length === 0 ? (
+                <div className="small muted" style={{ padding: 14, textAlign: "center" }}>
+                  Henüz kayıtlı proje kararı yok. Bu projede bir görev tamamladığınızda veya yukarıdan eklediğinizde burada görünür.
+                </div>
+              ) : (
+                decisionsModal.decisions.map((d) => (
+                  <div key={d.id} className="step-row-card">
+                    <div style={{ flex: 1 }}>
+                      <strong className="small">{d.title}</strong>
+                      <div className="small muted" style={{ fontSize: 10.5, marginTop: 2 }}>
+                        {d.createdAt}
+                      </div>
+                      <div className="small" style={{ marginTop: 4, whiteSpace: "pre-wrap" }}>
+                        {d.summary}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="node-mini-btn"
+                      title="Kararı sil"
+                      onClick={() => void handleDeleteDecision(d.id)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

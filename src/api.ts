@@ -78,6 +78,12 @@ export type AgentsResponse = {
 
 export type CliToolStatusState = "missing" | "auth_required" | "ready";
 
+export type CliToolModelRecord = {
+  model: string;
+  enabled: boolean;
+  syncedAt: string;
+};
+
 export type CliToolStatus = {
   id: string;
   name: string;
@@ -91,7 +97,34 @@ export type CliToolStatus = {
   loginHint: string;
   binaryPath: string | null;
   models?: string[];
+  allModels?: CliToolModelRecord[];
 };
+
+export type Project = {
+  id: string;
+  name: string;
+  color: string;
+  workspaceDir: string | null;
+  description: string;
+  decisionCount: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ProjectDecision = {
+  id: string;
+  projectId: string;
+  sessionId: string | null;
+  title: string;
+  summary: string;
+  createdAt: string;
+};
+
+export type SingleNodeRunEvent =
+  | { type: "start"; resolvedModel: string }
+  | { type: "delta"; text: string }
+  | { type: "done"; output: string; latencyMs: number; resolvedModel: string }
+  | { type: "error"; message: string; latencyMs: number };
 
 export type ApprovalRequest = {
   approvalId: string;
@@ -287,6 +320,13 @@ export function respondToApproval(approvalId: string, approved: boolean): Promis
 
 export function fetchTools(): Promise<{ tools: ToolInfo[]; defaultWorkspaceDir: string }> {
   return request("/tools");
+}
+
+export function pickWorkspaceFolder(current?: string): Promise<{ path: string | null }> {
+  return request("/workspace/pick", {
+    method: "POST",
+    body: JSON.stringify({ current: current?.trim() || undefined }),
+  });
 }
 
 export function fetchCliTools(): Promise<{ tools: CliToolStatus[] }> {
@@ -556,6 +596,9 @@ export type PlannedStep = {
   reason: string;
   score: number;
   recommendedKey: string;
+  parentStepId?: string | null;
+  dependsOn?: string[];
+  isSubAgent?: boolean;
 };
 
 export type OrchestratorPlan = {
@@ -563,18 +606,44 @@ export type OrchestratorPlan = {
   task: string;
   domain: TaskDomain;
   domainLabel: string;
-  decidedBy: "manager_auto" | "preset" | "user_override";
+  decidedBy: "manager_auto" | "manager_model" | "preset" | "user_override";
   presetName: string | null;
   reasoning: string;
   steps: PlannedStep[];
   relevantProfiles: CapabilityProfile[];
+  managerMode?: "auto" | "explicit";
+  managerProviderId?: string | null;
+  managerModel?: string | null;
+  managerLabel?: string | null;
+};
+
+export type OrchestratorSettings = {
+  providerId: string | null;
+  model: string | null;
+};
+
+export type ManagerRequest = {
+  managerMode?: "auto" | "explicit";
+  managerProviderId?: string | null;
+  managerModel?: string | null;
+};
+
+export type PriorStepContext = {
+  name: string;
+  status: "done" | "stopped" | "error";
+  output: string;
 };
 
 export type OrchestrationEvent =
+  | { type: "run_started"; runId: string }
+  | { type: "manager_intervention"; note: string; plan: OrchestratorPlan }
   | { type: "plan_ready"; plan: OrchestratorPlan }
+  | { type: "subagent_spawned"; parentStepIndex: number; stepIndex: number; step: PlannedStep }
+  | { type: "step_waiting"; stepIndex: number; waitingFor: number[]; reason: string }
   | { type: "step_start"; stepIndex: number; step: PlannedStep }
   | { type: "step_delta"; stepIndex: number; text: string }
   | { type: "step_done"; stepIndex: number; output: string; latencyMs: number }
+  | { type: "step_stopped"; stepIndex: number; partialOutput: string; reason: string; latencyMs: number }
   | { type: "step_error"; stepIndex: number; message: string; latencyMs: number }
   | {
       type: "evaluation_recorded";
@@ -582,7 +651,12 @@ export type OrchestrationEvent =
       evaluation: TaskEvaluation;
       profile: CapabilityProfile;
     }
-  | { type: "orchestration_done"; status: "completed" | "failed"; finalOutput: string };
+  | {
+      type: "orchestration_done";
+      status: "completed" | "failed" | "stopped";
+      finalOutput: string;
+      finalStepName?: string;
+    };
 
 export function fetchCapabilities(): Promise<{
   profiles: CapabilityProfile[];
@@ -622,25 +696,30 @@ export function fetchPresets(): Promise<{ presets: OrchestratorPreset[] }> {
   return request("/presets");
 }
 
+export function fetchOrchestratorSettings(): Promise<OrchestratorSettings> {
+  return request("/settings/orchestrator");
+}
+
+export function updateOrchestratorSettings(input: OrchestratorSettings): Promise<OrchestratorSettings> {
+  return request("/settings/orchestrator", { method: "PUT", body: JSON.stringify(input) });
+}
+
 export function planTask(input: {
   task: string;
   workspaceDir?: string;
   presetId?: string | null;
-}): Promise<{ plan: OrchestratorPlan }> {
+  projectId?: string | null;
+} & ManagerRequest): Promise<{ plan: OrchestratorPlan }> {
   return request("/orchestrator/plan", { method: "POST", body: JSON.stringify(input) });
 }
 
-export async function executePlan(
-  payload: {
-    task?: string;
-    workspaceDir?: string;
-    presetId?: string | null;
-    plan?: OrchestratorPlan;
-  },
+async function streamOrchestrationEndpoint(
+  path: string,
+  payload: Record<string, unknown>,
   onEvent: (event: OrchestrationEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const response = await fetch(`${BACKEND_URL}/orchestrator/execute`, {
+  const response = await fetch(`${BACKEND_URL}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -675,4 +754,181 @@ export async function executePlan(
       boundary = buffer.indexOf("\n\n");
     }
   }
+}
+
+export function executePlan(
+  payload: {
+    task?: string;
+    workspaceDir?: string;
+    presetId?: string | null;
+    projectId?: string | null;
+    plan?: OrchestratorPlan;
+  } & ManagerRequest,
+  onEvent: (event: OrchestrationEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  return streamOrchestrationEndpoint(
+    "/orchestrator/execute",
+    payload as Record<string, unknown>,
+    onEvent,
+    signal,
+  );
+}
+
+export function interveneOrchestration(
+  payload: {
+    originalTask: string;
+    intervention: string;
+    priorSteps: PriorStepContext[];
+    workspaceDir?: string;
+    presetId?: string | null;
+    projectId?: string | null;
+  } & ManagerRequest,
+  onEvent: (event: OrchestrationEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  return streamOrchestrationEndpoint(
+    "/orchestrator/intervene",
+    payload as Record<string, unknown>,
+    onEvent,
+    signal,
+  );
+}
+
+export async function runSingleNode(
+  payload: {
+    nodeName: string;
+    role: string;
+    systemPrompt: string;
+    agentId?: string | null;
+    providerId?: string | null;
+    model?: string | null;
+    prompt: string;
+    upstreamOutputs?: Array<{ name: string; role?: string; output: string }>;
+    workspaceDir?: string;
+    projectId?: string | null;
+  },
+  onEvent: (event: SingleNodeRunEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await fetch(`${BACKEND_URL}/orchestrator/run-node`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!response.ok || !response.body) {
+    const data = (await response.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(data?.error ?? `Tekil ajan çalıştırılamadı (${response.status}).`);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    let boundary = buffer.indexOf("\n\n");
+    while (boundary !== -1) {
+      const block = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      for (const line of block.split("\n")) {
+        if (line.startsWith("data:")) {
+          onEvent(JSON.parse(line.slice(5).trim()) as SingleNodeRunEvent);
+        }
+      }
+      boundary = buffer.indexOf("\n\n");
+    }
+  }
+}
+
+export function cancelOrchestrationRun(runId: string): Promise<{ ok: boolean }> {
+  return request(`/orchestrator/runs/${runId}/cancel`, { method: "POST" });
+}
+
+export function cancelOrchestrationStep(runId: string, stepIndex: number): Promise<{ ok: boolean }> {
+  return request(`/orchestrator/runs/${runId}/steps/${stepIndex}/cancel`, { method: "POST" });
+}
+
+export function syncCliToolModels(
+  toolId: string,
+): Promise<{ allModels: CliToolModelRecord[]; tools: CliToolStatus[] }> {
+  return request(`/cli-tools/${toolId}/sync-models`, { method: "POST" });
+}
+
+export function setCliToolModelEnabled(
+  toolId: string,
+  model: string,
+  enabled: boolean,
+): Promise<{ allModels: CliToolModelRecord[]; tools: CliToolStatus[] }> {
+  return request(`/cli-tools/${toolId}/models/${encodeURIComponent(model)}`, {
+    method: "PUT",
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export function setAllCliToolModelsEnabled(
+  toolId: string,
+  enabled: boolean,
+): Promise<{ allModels: CliToolModelRecord[]; tools: CliToolStatus[] }> {
+  return request(`/cli-tools/${toolId}/models`, {
+    method: "PUT",
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export function fetchProjects(): Promise<{ projects: Project[] }> {
+  return request("/projects");
+}
+
+export function createProject(input: {
+  name: string;
+  color?: string;
+  workspaceDir?: string | null;
+  description?: string;
+}): Promise<{ project: Project }> {
+  return request("/projects", { method: "POST", body: JSON.stringify(input) });
+}
+
+export function updateProject(
+  id: string,
+  input: {
+    name?: string;
+    color?: string;
+    workspaceDir?: string | null;
+    description?: string;
+  },
+): Promise<{ project: Project }> {
+  return request(`/projects/${id}`, { method: "PUT", body: JSON.stringify(input) });
+}
+
+export function deleteProject(id: string): Promise<{ ok: boolean }> {
+  return request(`/projects/${id}`, { method: "DELETE" });
+}
+
+export function fetchProjectDecisions(
+  projectId: string,
+): Promise<{ project: Project; decisions: ProjectDecision[] }> {
+  return request(`/projects/${projectId}/decisions`);
+}
+
+export function createProjectDecision(
+  projectId: string,
+  input: { title: string; summary: string; sessionId?: string | null },
+): Promise<{ decision: ProjectDecision }> {
+  return request(`/projects/${projectId}/decisions`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteProjectDecision(
+  projectId: string,
+  decisionId: string,
+): Promise<{ ok: boolean }> {
+  return request(`/projects/${projectId}/decisions/${decisionId}`, { method: "DELETE" });
 }

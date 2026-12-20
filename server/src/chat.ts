@@ -348,6 +348,21 @@ export async function* streamCompletion(
   }
 }
 
+export async function completeText(
+  provider: ProviderRecord,
+  model: string,
+  messages: ChatTurn[],
+  signal: AbortSignal,
+): Promise<string> {
+  let text = "";
+  for await (const chunk of streamCompletion(provider, model, messages, signal)) {
+    if (chunk.type === "delta") {
+      text += chunk.text;
+    }
+  }
+  return text;
+}
+
 async function* readLines(response: Response): AsyncGenerator<string> {
   if (!response.body) {
     return;

@@ -150,16 +150,36 @@ export async function* spawnStream(
     notify = null;
   };
 
+function killProcessTree(child: ReturnType<typeof spawn>): void {
+  const pid = child.pid;
+  if (process.platform === "win32" && pid) {
+    try {
+      const killer = spawn("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      killer.unref();
+    } catch {
+      // fallback
+    }
+  }
+  try {
+    child.kill();
+  } catch {
+    // zaten kapandı
+  }
+}
+
   const timer = setTimeout(() => {
     timedOut = true;
-    child.kill();
+    killProcessTree(child);
   }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
 
   const onAbort = () => {
-    child.kill();
+    killProcessTree(child);
   };
   if (options.signal.aborted) {
-    child.kill();
+    killProcessTree(child);
   } else {
     options.signal.addEventListener("abort", onAbort, { once: true });
   }

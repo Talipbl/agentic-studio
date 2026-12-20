@@ -17,6 +17,7 @@ import {
   type TaskDomain,
   type TaskEvaluation,
 } from "../api";
+import { WorkspacePicker } from "./WorkspacePicker";
 
 type ChoiceOption = ModelChoice & { key: string; label: string };
 
@@ -413,10 +414,10 @@ export function OrchestratorPanel({
               </label>
               <label>
                 Çalışma klasörü
-                <input
+                <WorkspacePicker
                   value={workspaceDir}
-                  onChange={(e) => onWorkspaceChange(e.target.value)}
                   disabled={running || planning}
+                  onChange={onWorkspaceChange}
                 />
               </label>
             </div>

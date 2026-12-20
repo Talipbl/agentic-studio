@@ -5,6 +5,7 @@ import {
   fetchHealth,
   fetchModels,
   fetchOllamaStatus,
+  fetchOrchestratorSettings,
   fetchProviders,
   fetchTools,
   type Agent,
@@ -12,6 +13,7 @@ import {
   type HealthResponse,
   type ModelChoice,
   type OllamaStatus,
+  type OrchestratorSettings,
   type Provider,
   type ProviderKind,
   type ToolInfo,
@@ -40,14 +42,19 @@ export function App() {
   const [cliTools, setCliTools] = useState<CliToolStatus[]>([]);
   const [workspaceDir, setWorkspaceDir] = useState("");
   const [secondaryView, setSecondaryView] = useState<SecondaryView>(null);
+  const [orchestratorSettings, setOrchestratorSettings] = useState<OrchestratorSettings>({
+    providerId: null,
+    model: null,
+  });
 
   const loadWorkspaceMeta = useCallback(async () => {
-    const [provRes, ollamaRes, agentRes, toolsRes, cliRes] = await Promise.all([
+    const [provRes, ollamaRes, agentRes, toolsRes, cliRes, orchRes] = await Promise.all([
       fetchProviders(),
       fetchOllamaStatus(),
       fetchAgents(),
       fetchTools(),
       fetchCliTools(),
+      fetchOrchestratorSettings(),
     ]);
     setProviders(provRes.providers);
     setDefaults(provRes.defaults);
@@ -56,6 +63,7 @@ export function App() {
     setAvailableTools(toolsRes.tools);
     setWorkspaceDir((cur) => cur || toolsRes.defaultWorkspaceDir);
     setCliTools(cliRes.tools);
+    setOrchestratorSettings(orchRes);
 
     const groups = await Promise.all(
       provRes.providers.map(async (provider) => {
@@ -72,7 +80,20 @@ export function App() {
         }
       }),
     );
-    setOptions(groups.flat());
+
+    const cliModelOptions = cliRes.tools
+      .filter((tool) => tool.state === "ready")
+      .flatMap<ChoiceOption>((tool) => {
+        const models = tool.models && tool.models.length > 0 ? tool.models : ["default"];
+        return models.map((model) => ({
+          providerId: `cli:${tool.id}`,
+          model,
+          key: `cli:${tool.id}|${model}`,
+          label: `${model} · ${tool.name}`,
+        }));
+      });
+
+    setOptions([...groups.flat(), ...cliModelOptions]);
   }, []);
 
   useEffect(() => {
@@ -105,6 +126,8 @@ export function App() {
           providers={providers}
           defaults={defaults}
           ollama={ollama}
+          modelOptions={options}
+          orchestratorSettings={orchestratorSettings}
           onChanged={() => loadWorkspaceMeta()}
         />
       );
@@ -157,6 +180,7 @@ export function App() {
       agents={agents}
       cliTools={cliTools}
       modelOptions={options}
+      orchestratorSettings={orchestratorSettings}
       workspaceDir={workspaceDir}
       onWorkspaceChange={setWorkspaceDir}
       backendHealthy={health?.status === "hazir"}

@@ -2,16 +2,20 @@
 
 Windows üzerinde çalışan yerel çok ajanlı masaüstü uygulama.
 
-## Aşama 0
+## Çalıştırma (Tauri)
 
-- Tauri + React + TypeScript arayüz
-- Node.js + Hono arka uç (`127.0.0.1:47821`)
-- SQLite şeması: ayarlar, sağlayıcılar, ajanlar, sohbetler, mesajlar
-- Ana ekranda arka uç sağlık durumu
+Birincil yol masaüstü kabuğudur. Tauri penceresi açılınca Node arka uç (`127.0.0.1:47821`) başlar, pencere kapanınca durur.
 
-## Geliştirme (tarayıcı)
+```bash
+npm install
+npm run tauri:dev
+```
 
-Masaüstü kabuğu (Tauri) Aşama 7’ye kadar ertelendi. Şimdilik arayüz tarayıcıda çalışır.
+Gereksinimler: Node.js, Rust, Windows C++ Build Tools.
+
+Arayüz teması tarayıcıdaki stüdyo görünümüyle aynıdır. Tauri açıkken ayrıca `npm run server` çalıştırmayın; 47821 portu çakışır.
+
+## Geliştirme (tarayıcı, isteğe bağlı)
 
 ```bash
 npm install

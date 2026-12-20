@@ -37,7 +37,23 @@ import {
 } from "./agents.ts";
 import { executeTool, getToolDefinitions, isRiskyTool } from "./tools.ts";
 import { describeApproval, requestApproval, resolveApproval } from "./approvals.ts";
-import { getAdapter, getAllAdapterStatuses } from "./cli-adapters/registry.ts";
+import {
+  getAdapter,
+  getAllAdapterStatuses,
+  setAllCliToolModelsEnabled,
+  setCliToolModelEnabled,
+  syncCliToolModels,
+} from "./cli-adapters/registry.ts";
+import {
+  addProjectDecision,
+  createProject,
+  deleteProject,
+  deleteProjectDecision,
+  getProject,
+  listProjectDecisions,
+  listProjects,
+  updateProject,
+} from "./projects.ts";
 import {
   createWorkflow,
   deleteWorkflow,
@@ -69,10 +85,17 @@ import {
 } from "./capabilities.ts";
 import {
   buildInventory,
+  cancelOrchestrationRun,
+  cancelOrchestrationStep,
   executeOrchestration,
+  executeSingleNode,
+  planIntervention,
   planOrchestration,
   type OrchestratorPlan,
+  type PriorStepContext,
 } from "./orchestrator.ts";
+import { getOrchestratorSettings, setOrchestratorSettings } from "./settings.ts";
+import { pickWorkspaceFolder } from "./folder-picker.ts";
 
 const host = process.env.MAR_HOST ?? "127.0.0.1";
 const port = Number(process.env.MAR_PORT ?? "47821");
@@ -92,6 +115,7 @@ app.use(
       "http://127.0.0.1:1420",
       "https://tauri.localhost",
       "http://tauri.localhost",
+      "tauri://localhost",
     ],
   }),
 );
@@ -190,6 +214,20 @@ app.get("/tools", (c) => {
   return c.json({ tools: AVAILABLE_TOOLS, defaultWorkspaceDir: process.cwd() });
 });
 
+app.post("/workspace/pick", async (c) => {
+  const body = await c.req.json<{ current?: unknown }>().catch(() => null);
+  const current = typeof body?.current === "string" ? body.current.trim() : "";
+  try {
+    const path = await pickWorkspaceFolder(current || undefined);
+    return c.json({ path });
+  } catch (error) {
+    throw new HttpError(
+      500,
+      error instanceof Error ? error.message : "Klasör seçici açılamadı.",
+    );
+  }
+});
+
 app.post("/approvals/:id", async (c) => {
   const body = await c.req.json<{ approved?: unknown }>().catch(() => null);
   if (!body || typeof body.approved !== "boolean") {
@@ -202,7 +240,7 @@ app.post("/approvals/:id", async (c) => {
 // ---- Oturumlu CLI araçları ----
 
 app.get("/cli-tools", async (c) => {
-  return c.json({ tools: await getAllAdapterStatuses() });
+  return c.json({ tools: await getAllAdapterStatuses(db) });
 });
 
 app.get("/cli-tools/:id/models", async (c) => {
@@ -212,6 +250,103 @@ app.get("/cli-tools/:id/models", async (c) => {
   }
   const models = adapter.listModels ? await adapter.listModels() : [];
   return c.json({ models });
+});
+
+app.post("/cli-tools/:id/sync-models", async (c) => {
+  const toolId = c.req.param("id");
+  const adapter = getAdapter(toolId);
+  if (!adapter) {
+    return notFound(c, "Oturumlu araç bulunamadı.");
+  }
+  const allModels = await syncCliToolModels(db, toolId);
+  const tools = await getAllAdapterStatuses(db);
+  return c.json({ allModels, tools });
+});
+
+app.put("/cli-tools/:id/models/:model", async (c) => {
+  const toolId = c.req.param("id");
+  const model = decodeURIComponent(c.req.param("model"));
+  const adapter = getAdapter(toolId);
+  if (!adapter) {
+    return notFound(c, "Oturumlu araç bulunamadı.");
+  }
+  const body = await c.req.json<{ enabled?: unknown }>().catch(() => null);
+  if (!body || typeof body.enabled !== "boolean") {
+    throw new HttpError(400, "enabled (boolean) alanı gereklidir.");
+  }
+  const allModels = setCliToolModelEnabled(db, toolId, model, body.enabled);
+  const tools = await getAllAdapterStatuses(db);
+  return c.json({ allModels, tools });
+});
+
+app.put("/cli-tools/:id/models", async (c) => {
+  const toolId = c.req.param("id");
+  const adapter = getAdapter(toolId);
+  if (!adapter) {
+    return notFound(c, "Oturumlu araç bulunamadı.");
+  }
+  const body = await c.req.json<{ enabled?: unknown }>().catch(() => null);
+  if (!body || typeof body.enabled !== "boolean") {
+    throw new HttpError(400, "enabled (boolean) alanı gereklidir.");
+  }
+  const allModels = setAllCliToolModelsEnabled(db, toolId, body.enabled);
+  const tools = await getAllAdapterStatuses(db);
+  return c.json({ allModels, tools });
+});
+
+// ---- Projeler ve Proje Kararları ----
+
+app.get("/projects", (c) => {
+  return c.json({ projects: listProjects(db) });
+});
+
+app.post("/projects", async (c) => {
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!body) {
+    throw new HttpError(400, "Geçerli JSON gövdesi gereklidir.");
+  }
+  const project = createProject(db, body);
+  return c.json({ project }, 201);
+});
+
+app.put("/projects/:id", async (c) => {
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!body) {
+    throw new HttpError(400, "Geçerli JSON gövdesi gereklidir.");
+  }
+  const project = updateProject(db, c.req.param("id"), body);
+  return project ? c.json({ project }) : notFound(c, "Proje bulunamadı.");
+});
+
+app.delete("/projects/:id", (c) => {
+  return deleteProject(db, c.req.param("id"))
+    ? c.json({ ok: true })
+    : notFound(c, "Proje bulunamadı.");
+});
+
+app.get("/projects/:id/decisions", (c) => {
+  const project = getProject(db, c.req.param("id"));
+  if (!project) {
+    return notFound(c, "Proje bulunamadı.");
+  }
+  return c.json({ project, decisions: listProjectDecisions(db, project.id) });
+});
+
+app.post("/projects/:id/decisions", async (c) => {
+  const body = await c.req
+    .json<{ title?: unknown; summary?: unknown; sessionId?: unknown }>()
+    .catch(() => null);
+  const title = typeof body?.title === "string" ? body.title : "Proje Kararı";
+  const summary = typeof body?.summary === "string" ? body.summary : "";
+  const sessionId = typeof body?.sessionId === "string" ? body.sessionId : null;
+  const decision = addProjectDecision(db, c.req.param("id"), { title, summary, sessionId });
+  return c.json({ decision }, 201);
+});
+
+app.delete("/projects/:id/decisions/:decisionId", (c) => {
+  return deleteProjectDecision(db, c.req.param("decisionId"))
+    ? c.json({ ok: true })
+    : notFound(c, "Karar kaydı bulunamadı.");
 });
 
 app.post("/cli-tools/compare", async (c) => {
@@ -504,13 +639,50 @@ app.delete("/presets/:id", (c) => {
 
 // ---- Otonom Yönetici (Orchestrator) ----
 
+app.get("/settings/orchestrator", (c) => {
+  return c.json(getOrchestratorSettings(db));
+});
+
+app.put("/settings/orchestrator", async (c) => {
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!body) {
+    throw new HttpError(400, "Geçersiz istek gövdesi.");
+  }
+  return c.json(setOrchestratorSettings(db, body));
+});
+
 app.get("/orchestrator/inventory", async (c) => {
   return c.json(await buildInventory(db));
 });
 
+function readManagerFields(body: {
+  managerMode?: unknown;
+  managerProviderId?: unknown;
+  managerModel?: unknown;
+} | null) {
+  return {
+    managerMode: typeof body?.managerMode === "string" ? body.managerMode : "auto",
+    managerProviderId:
+      typeof body?.managerProviderId === "string" && body.managerProviderId.trim()
+        ? body.managerProviderId.trim()
+        : null,
+    managerModel:
+      typeof body?.managerModel === "string" && body.managerModel.trim()
+        ? body.managerModel.trim()
+        : null,
+  };
+}
+
 app.post("/orchestrator/plan", async (c) => {
   const body = await c.req
-    .json<{ task?: unknown; workspaceDir?: unknown; presetId?: unknown }>()
+    .json<{
+      task?: unknown;
+      workspaceDir?: unknown;
+      presetId?: unknown;
+      managerMode?: unknown;
+      managerProviderId?: unknown;
+      managerModel?: unknown;
+    }>()
     .catch(() => null);
   const task = typeof body?.task === "string" ? body.task.trim() : "";
   if (!task) {
@@ -522,9 +694,20 @@ app.post("/orchestrator/plan", async (c) => {
       : process.cwd();
   const presetId =
     typeof body?.presetId === "string" && body.presetId.trim() ? body.presetId.trim() : null;
+  const projectId =
+    typeof (body as { projectId?: unknown } | null)?.projectId === "string" &&
+    ((body as { projectId?: string }).projectId ?? "").trim()
+      ? (body as { projectId: string }).projectId.trim()
+      : null;
 
   try {
-    const result = await planOrchestration(db, { task, workspaceDir, presetId });
+    const result = await planOrchestration(db, {
+      task,
+      workspaceDir,
+      presetId,
+      projectId,
+      ...readManagerFields(body),
+    });
     return c.json(result);
   } catch (error) {
     throw new HttpError(
@@ -540,6 +723,10 @@ app.post("/orchestrator/execute", async (c) => {
       task?: unknown;
       workspaceDir?: unknown;
       presetId?: unknown;
+      projectId?: unknown;
+      managerMode?: unknown;
+      managerProviderId?: unknown;
+      managerModel?: unknown;
       plan?: OrchestratorPlan;
     }>()
     .catch(() => null);
@@ -548,6 +735,8 @@ app.post("/orchestrator/execute", async (c) => {
     typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
       ? body.workspaceDir.trim()
       : process.cwd();
+  const projectId =
+    typeof body?.projectId === "string" && body.projectId.trim() ? body.projectId.trim() : null;
 
   let plan = body?.plan ?? null;
   if (!plan) {
@@ -558,7 +747,15 @@ app.post("/orchestrator/execute", async (c) => {
     const presetId =
       typeof body?.presetId === "string" && body.presetId.trim() ? body.presetId.trim() : null;
     try {
-      plan = (await planOrchestration(db, { task, workspaceDir, presetId })).plan;
+      plan = (
+        await planOrchestration(db, {
+          task,
+          workspaceDir,
+          presetId,
+          projectId,
+          ...readManagerFields(body),
+        })
+      ).plan;
     } catch (error) {
       throw new HttpError(
         400,
@@ -573,7 +770,177 @@ app.post("/orchestrator/execute", async (c) => {
 
     await executeOrchestration(
       db,
-      { plan, workspaceDir, signal: c.req.raw.signal },
+      { plan, workspaceDir, projectId, signal: c.req.raw.signal },
+      async (event) => {
+        await send(event as unknown as Record<string, unknown>);
+      },
+    );
+  });
+});
+
+app.post("/orchestrator/run-node", async (c) => {
+  const body = await c.req
+    .json<{
+      nodeName?: unknown;
+      role?: unknown;
+      systemPrompt?: unknown;
+      agentId?: unknown;
+      providerId?: unknown;
+      model?: unknown;
+      prompt?: unknown;
+      upstreamOutputs?: unknown;
+      workspaceDir?: unknown;
+      projectId?: unknown;
+    }>()
+    .catch(() => null);
+
+  const prompt = typeof body?.prompt === "string" ? body.prompt.trim() : "";
+  if (!prompt) {
+    throw new HttpError(400, "Tekil ajan çalıştırma talimatı boş olamaz.");
+  }
+
+  const nodeName =
+    typeof body?.nodeName === "string" && body.nodeName.trim() ? body.nodeName.trim() : "Ajan";
+  const role =
+    typeof body?.role === "string" && body.role.trim() ? body.role.trim() : "Uzman Ajan";
+  const systemPrompt = typeof body?.systemPrompt === "string" ? body.systemPrompt : "";
+  const agentId =
+    typeof body?.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : null;
+  const providerId =
+    typeof body?.providerId === "string" && body.providerId.trim() ? body.providerId.trim() : null;
+  const model = typeof body?.model === "string" && body.model.trim() ? body.model.trim() : null;
+  const workspaceDir =
+    typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
+      ? body.workspaceDir.trim()
+      : process.cwd();
+  const projectId =
+    typeof body?.projectId === "string" && body.projectId.trim() ? body.projectId.trim() : null;
+
+  const upstreamOutputs = Array.isArray(body?.upstreamOutputs)
+    ? body.upstreamOutputs
+        .filter((u): u is Record<string, unknown> => Boolean(u && typeof u === "object"))
+        .map((u) => ({
+          name: typeof u.name === "string" ? u.name : "Bağlı Ajan",
+          role: typeof u.role === "string" ? u.role : undefined,
+          output: typeof u.output === "string" ? u.output : "",
+        }))
+    : [];
+
+  return streamSSE(c, async (stream) => {
+    const send = (payload: Record<string, unknown>) =>
+      stream.writeSSE({ data: JSON.stringify(payload) });
+
+    await executeSingleNode(
+      db,
+      {
+        nodeName,
+        role,
+        systemPrompt,
+        agentId,
+        providerId,
+        model,
+        prompt,
+        upstreamOutputs,
+        workspaceDir,
+        projectId,
+        signal: c.req.raw.signal,
+      },
+      async (ev) => {
+        await send(ev as unknown as Record<string, unknown>);
+      },
+    );
+  });
+});
+
+app.post("/orchestrator/runs/:runId/cancel", (c) => {
+  const cancelled = cancelOrchestrationRun(c.req.param("runId"));
+  return c.json({ ok: cancelled });
+});
+
+app.post("/orchestrator/runs/:runId/steps/:stepIndex/cancel", (c) => {
+  const stepIndex = Number(c.req.param("stepIndex"));
+  if (!Number.isInteger(stepIndex) || stepIndex < 0) {
+    throw new HttpError(400, "Geçersiz adım indeksi.");
+  }
+  const cancelled = cancelOrchestrationStep(c.req.param("runId"), stepIndex);
+  return c.json({ ok: cancelled });
+});
+
+app.post("/orchestrator/intervene", async (c) => {
+  const body = await c.req
+    .json<{
+      originalTask?: unknown;
+      intervention?: unknown;
+      priorSteps?: unknown;
+      workspaceDir?: unknown;
+      presetId?: unknown;
+      projectId?: unknown;
+      managerMode?: unknown;
+      managerProviderId?: unknown;
+      managerModel?: unknown;
+    }>()
+    .catch(() => null);
+
+  const originalTask = typeof body?.originalTask === "string" ? body.originalTask.trim() : "";
+  const intervention = typeof body?.intervention === "string" ? body.intervention.trim() : "";
+  if (!intervention) {
+    throw new HttpError(400, "Kullanıcı müdahale mesajı boş olamaz.");
+  }
+
+  const workspaceDir =
+    typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
+      ? body.workspaceDir.trim()
+      : process.cwd();
+  const presetId =
+    typeof body?.presetId === "string" && body.presetId.trim() ? body.presetId.trim() : null;
+  const projectId =
+    typeof body?.projectId === "string" && body.projectId.trim() ? body.projectId.trim() : null;
+
+  const priorSteps: PriorStepContext[] = Array.isArray(body?.priorSteps)
+    ? body.priorSteps
+        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
+        .map((s) => ({
+          name: typeof s.name === "string" ? s.name : "Adım",
+          status:
+            s.status === "done" || s.status === "stopped" || s.status === "error"
+              ? s.status
+              : "stopped",
+          output: typeof s.output === "string" ? s.output : "",
+        }))
+    : [];
+
+  let planned;
+  try {
+    planned = await planIntervention(db, {
+      originalTask: originalTask || intervention,
+      intervention,
+      priorSteps,
+      workspaceDir,
+      presetId,
+      projectId,
+      ...readManagerFields(body),
+    });
+  } catch (error) {
+    throw new HttpError(
+      400,
+      error instanceof Error ? error.message : "Müdahale planı oluşturulamadı.",
+    );
+  }
+
+  return streamSSE(c, async (stream) => {
+    const send = (payload: Record<string, unknown>) =>
+      stream.writeSSE({ data: JSON.stringify(payload) });
+
+    await executeOrchestration(
+      db,
+      {
+        plan: planned.plan,
+        workspaceDir,
+        projectId,
+        signal: c.req.raw.signal,
+        priorSteps,
+        interventionNote: planned.evaluationNote,
+      },
       async (event) => {
         await send(event as unknown as Record<string, unknown>);
       },

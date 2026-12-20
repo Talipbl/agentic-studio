@@ -135,7 +135,7 @@ export const antigravityAdapter: CliToolAdapter = {
     for await (const ev of spawnStream(status.binaryPath, args, {
       cwd: input.workspaceDir,
       signal: input.signal,
-      timeoutMs: input.timeoutMs ?? 120_000,
+      timeoutMs: input.timeoutMs ?? 240_000,
     })) {
       yield ev;
     }

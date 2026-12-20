@@ -28,8 +28,7 @@ CREATE TABLE IF NOT EXISTS agents (
   provider_id TEXT,
   model TEXT,
   tools_json TEXT NOT NULL DEFAULT '[]',
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  FOREIGN KEY (provider_id) REFERENCES providers(id)
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS chats (
@@ -40,8 +39,7 @@ CREATE TABLE IF NOT EXISTS chats (
   model TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-  FOREIGN KEY (agent_id) REFERENCES agents(id),
-  FOREIGN KEY (provider_id) REFERENCES providers(id)
+  FOREIGN KEY (agent_id) REFERENCES agents(id)
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -142,6 +140,34 @@ CREATE TABLE IF NOT EXISTS orchestrator_presets (
   allowed_channels_json TEXT NOT NULL DEFAULT '["cli","agent","model"]',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS cli_tool_models (
+  tool_id TEXT NOT NULL,
+  model TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  synced_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (tool_id, model)
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  color TEXT NOT NULL DEFAULT '#3b82f6',
+  workspace_dir TEXT,
+  description TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS project_decisions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  session_id TEXT,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
 `;
 
 export function resolveDatabasePath(): string {
@@ -153,16 +179,72 @@ export function resolveDatabasePath(): string {
   return join(appData, "MultiAgentRAG", "app.db");
 }
 
+function migrateDropProviderForeignKeys(db: AppDatabase): void {
+  const agentFks = db.prepare("PRAGMA foreign_key_list(agents)").all() as Array<{
+    table: string;
+  }>;
+  if (agentFks.some((fk) => fk.table === "providers")) {
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(`
+      BEGIN TRANSACTION;
+      CREATE TABLE agents_new (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        system_prompt TEXT NOT NULL DEFAULT '',
+        provider_id TEXT,
+        model TEXT,
+        tools_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO agents_new (id, name, role, system_prompt, provider_id, model, tools_json, created_at)
+      SELECT id, name, role, system_prompt, provider_id, model, tools_json, created_at FROM agents;
+      DROP TABLE agents;
+      ALTER TABLE agents_new RENAME TO agents;
+      COMMIT;
+    `);
+    db.exec("PRAGMA foreign_keys = ON;");
+  }
+
+  const chatFks = db.prepare("PRAGMA foreign_key_list(chats)").all() as Array<{
+    table: string;
+  }>;
+  if (chatFks.some((fk) => fk.table === "providers")) {
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(`
+      BEGIN TRANSACTION;
+      CREATE TABLE chats_new (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        agent_id TEXT,
+        provider_id TEXT,
+        model TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (agent_id) REFERENCES agents(id)
+      );
+      INSERT INTO chats_new (id, title, agent_id, provider_id, model, created_at, updated_at)
+      SELECT id, title, agent_id, provider_id, model, created_at, updated_at FROM chats;
+      DROP TABLE chats;
+      ALTER TABLE chats_new RENAME TO chats;
+      COMMIT;
+    `);
+    db.exec("PRAGMA foreign_keys = ON;");
+  }
+}
+
 export function openDatabase(dbPath = resolveDatabasePath()): AppDatabase {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA journal_mode = WAL;");
+  db.exec("PRAGMA busy_timeout = 5000;");
   db.exec(SCHEMA);
+  migrateDropProviderForeignKeys(db);
   db.prepare(
     `INSERT INTO settings (key, value) VALUES (?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
-  ).run("schema_version", "4");
+  ).run("schema_version", "6");
   return db;
 }
 

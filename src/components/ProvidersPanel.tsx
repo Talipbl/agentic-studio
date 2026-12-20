@@ -1,16 +1,23 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   createProvider,
   deleteProvider,
+  updateOrchestratorSettings,
+  type ModelChoice,
   type OllamaStatus,
+  type OrchestratorSettings,
   type Provider,
   type ProviderKind,
 } from "../api";
+
+type ChoiceOption = ModelChoice & { key: string; label: string };
 
 type Props = {
   providers: Provider[];
   defaults: Record<ProviderKind, string>;
   ollama: OllamaStatus | null;
+  modelOptions: ChoiceOption[];
+  orchestratorSettings: OrchestratorSettings;
   onChanged: () => Promise<void>;
 };
 
@@ -19,13 +26,30 @@ const KIND_LABELS: Record<ProviderKind, string> = {
   "openai-compatible": "OpenAI uyumlu API",
 };
 
-export function ProvidersPanel({ providers, defaults, ollama, onChanged }: Props) {
+export function ProvidersPanel({
+  providers,
+  defaults,
+  ollama,
+  modelOptions,
+  orchestratorSettings,
+  onChanged,
+}: Props) {
   const [name, setName] = useState("");
   const [kind, setKind] = useState<ProviderKind>("ollama");
   const [baseUrl, setBaseUrl] = useState(defaults.ollama ?? "");
   const [apiKey, setApiKey] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [defaultModelKey, setDefaultModelKey] = useState("");
+  const [savingDefault, setSavingDefault] = useState(false);
+
+  useEffect(() => {
+    if (orchestratorSettings.providerId && orchestratorSettings.model) {
+      setDefaultModelKey(`${orchestratorSettings.providerId}|${orchestratorSettings.model}`);
+      return;
+    }
+    setDefaultModelKey("");
+  }, [orchestratorSettings.providerId, orchestratorSettings.model]);
 
   function changeKind(next: ProviderKind) {
     setKind(next);
@@ -63,6 +87,31 @@ export function ProvidersPanel({ providers, defaults, ollama, onChanged }: Props
     }
   }
 
+  async function saveDefaultModel(nextKey: string) {
+    setError(null);
+    setSavingDefault(true);
+    setDefaultModelKey(nextKey);
+    try {
+      if (!nextKey) {
+        await updateOrchestratorSettings({ providerId: null, model: null });
+      } else {
+        const selected = modelOptions.find((option) => option.key === nextKey);
+        if (!selected) {
+          throw new Error("Seçilen model listede yok.");
+        }
+        await updateOrchestratorSettings({
+          providerId: selected.providerId,
+          model: selected.model,
+        });
+      }
+      await onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Varsayılan orkestrasyon modeli kaydedilemedi.");
+    } finally {
+      setSavingDefault(false);
+    }
+  }
+
   return (
     <section className="panel">
       <h2>Model sağlayıcıları</h2>
@@ -82,6 +131,27 @@ export function ProvidersPanel({ providers, defaults, ollama, onChanged }: Props
           </span>
         )}
       </div>
+
+      <label>
+        Varsayılan orkestrasyon modeli
+        <select
+          value={defaultModelKey}
+          disabled={savingDefault || modelOptions.length === 0}
+          onChange={(e) => void saveDefaultModel(e.target.value)}
+        >
+          <option value="">
+            {modelOptions[0] ? `Otomatik · ilk model (${modelOptions[0].label})` : "Kullanılabilir model yok"}
+          </option>
+          {modelOptions.map((option) => (
+            <option key={option.key} value={option.key}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      <p className="muted small">
+        Yeni işte Auto seçilirse bu model orkestrasyonu yapar. Kayıt yoksa listedeki ilk model kullanılır.
+      </p>
 
       {providers.length === 0 ? (
         <p className="muted">Henüz sağlayıcı yok. Aşağıdan bir tane ekleyin.</p>

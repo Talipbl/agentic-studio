@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "./db.ts";
 import { getAgent, type ToolName } from "./agents.ts";
 import { streamCompletion, type ChatTurn } from "./chat.ts";
-import { getAdapter } from "./cli-adapters/registry.ts";
+import { getAdapter, parseCliProviderId, runCliText } from "./cli-adapters/registry.ts";
 import { HttpError, getProviderRecord, listProviders } from "./providers.ts";
 import { executeTool, getToolDefinitions, isRiskyTool } from "./tools.ts";
 
@@ -259,6 +259,19 @@ export async function executeStepTarget(
       }
       throw new Error(`Adım "${step.name}" için varsayılan model seçilmelidir.`);
     }
+  }
+
+  const cliToolFromProvider = parseCliProviderId(providerId);
+  if (cliToolFromProvider) {
+    const fullPrompt = systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt;
+    const text = await runCliText(cliToolFromProvider, {
+      prompt: fullPrompt,
+      workspaceDir,
+      model,
+      signal,
+      onDelta,
+    });
+    return text || "(Çıktı yok)";
   }
 
   const provider = getProviderRecord(db, providerId);
