@@ -1,0 +1,63 @@
+services:
+  rag:
+    build:
+      context: .
+      dockerfile: rag-service/Dockerfile
+    container_name: multi-agent-rag-rag
+    restart: unless-stopped
+    environment:
+      MAR_RAG_HOST: 0.0.0.0
+      MAR_RAG_PORT: 47822
+      MAR_RAG_DATA: /data/rag-chroma
+    ports:
+      - "${MAR_RAG_PORT:-47822}:47822"
+    volumes:
+      - rag-data:/data/rag-chroma
+      - rag-cache:/root/.cache
+      - ${WORKSPACE_DIR:-.}:/workspace:ro
+
+  server:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    container_name: multi-agent-rag-server
+    restart: unless-stopped
+    depends_on:
+      rag:
+        condition: service_healthy
+    environment:
+      MAR_HOST: 0.0.0.0
+      MAR_PORT: 47821
+      MAR_DB_PATH: /data/app.db
+      MAR_SECRETS_FILE: /data/secrets.json
+      MAR_RAG_HOST: rag
+      MAR_RAG_PORT: 47822
+      MAR_RAG_URL: http://rag:47822
+      MAR_OLLAMA_URL: ${MAR_OLLAMA_URL:-http://host.docker.internal:11434}
+      MAR_CORS_ORIGINS: ${MAR_CORS_ORIGINS:-http://localhost:1420,http://127.0.0.1:1420}
+    ports:
+      - "${MAR_PORT:-47821}:47821"
+    volumes:
+      - server-data:/data
+      - ${WORKSPACE_DIR:-.}:/workspace
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VITE_BACKEND_URL: ${VITE_BACKEND_URL:-/api}
+    container_name: multi-agent-rag-frontend
+    restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_PORT:-1420}:1420"
+
+volumes:
+  server-data:
+  rag-data:
+  rag-cache:

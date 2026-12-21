@@ -14,7 +14,10 @@
     "tauri": "tauri",
     "tauri:dev": "tauri dev --no-watch",
     "tauri:dev:watch": "tauri dev",
-    "tauri:build": "tauri build"
+    "tauri:build": "tauri build",
+    "docker:up": "docker compose up --build -d",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs -f"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.13",
