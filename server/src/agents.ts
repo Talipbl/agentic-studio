@@ -3,7 +3,20 @@ import type { AppDatabase } from "./db.ts";
 import { getAdapter, parseCliProviderId } from "./cli-adapters/registry.ts";
 import { HttpError } from "./providers.ts";
 
-export const TOOL_NAMES = ["read_file", "write_file", "search_dir", "run_terminal"] as const;
+export const TOOL_NAMES = [
+  "read_file",
+  "write_file",
+  "search_dir",
+  "run_terminal",
+  "save_note",
+  "search_notes",
+  "add_todo",
+  "list_todos",
+  "complete_todo",
+  "manage_recurring",
+  "read_calendar",
+  "recall_memory",
+] as const;
 export type ToolName = (typeof TOOL_NAMES)[number];
 
 export type ToolInfo = {
@@ -37,6 +50,54 @@ export const AVAILABLE_TOOLS: ToolInfo[] = [
     label: "Terminal",
     description: "Çalışma klasöründe kabuk komutu çalıştırır (onay gerektirir).",
     requiresApproval: true,
+  },
+  {
+    name: "save_note",
+    label: "Not kaydet",
+    description: "Kişisel asistan notlarına yeni bir not kaydeder.",
+    requiresApproval: false,
+  },
+  {
+    name: "search_notes",
+    label: "Notlarda ara",
+    description: "Kayıtlı kişisel notları arar veya listeler.",
+    requiresApproval: false,
+  },
+  {
+    name: "add_todo",
+    label: "Yapılacak ekle",
+    description: "Yapılacaklar listesine yeni görev ekler.",
+    requiresApproval: false,
+  },
+  {
+    name: "list_todos",
+    label: "Yapılacakları listele",
+    description: "Açık veya tamamlanmış yapılacakları listeler.",
+    requiresApproval: false,
+  },
+  {
+    name: "complete_todo",
+    label: "Yapılacağı tamamla",
+    description: "Bir yapılacak maddesini tamamlandı olarak işaretler.",
+    requiresApproval: false,
+  },
+  {
+    name: "manage_recurring",
+    label: "Tekrarlayan görev",
+    description: "Günlük/haftalık tekrarlayan görev ekler veya listeler.",
+    requiresApproval: false,
+  },
+  {
+    name: "read_calendar",
+    label: "Takvim oku",
+    description: "Takvim bağlıysa yaklaşan etkinlikleri okur.",
+    requiresApproval: false,
+  },
+  {
+    name: "recall_memory",
+    label: "Bellekten hatırla",
+    description: "Önceki sohbet ve not belleğinde arama yapar.",
+    requiresApproval: false,
   },
 ];
 
@@ -271,36 +332,73 @@ const DEFAULT_AGENTS: Array<{
   {
     id: "builtin-asistan",
     name: "Asistan",
-    role: "Genel asistan",
+    role: "Kişisel asistan",
     systemPrompt:
-      "Sen yardımcı, sade ve açık konuşan bir genel asistansın. Soruları doğrudan ve anlaşılır biçimde yanıtla.",
-    tools: [],
+      "Sen kullanıcının kişisel asistanısın. Not kaydetme, not arama, yapılacak ekleme/listeleme/tamamlama, tekrarlayan görev yönetme, bağlıysa takvimden yaklaşan işleri okuma ve kısa sohbet belleğinden bilgi hatırlama araçlarına sahipsin. Kullanıcı bir bilgiyi kaydetmeni, yapılacak eklemeni, takvime bakmanı veya daha önce kaydettiği bir şeyi hatırlamanı istediğinde ilgili araçları doğrudan kullan ve sade, net Türkçe yanıt ver.",
+    tools: [
+      "save_note",
+      "search_notes",
+      "add_todo",
+      "list_todos",
+      "complete_todo",
+      "manage_recurring",
+      "read_calendar",
+      "recall_memory",
+    ],
   },
+];
+
+const ASSISTANT_DEFAULT_TOOLS: ToolName[] = [
+  "save_note",
+  "search_notes",
+  "add_todo",
+  "list_todos",
+  "complete_todo",
+  "manage_recurring",
+  "read_calendar",
+  "recall_memory",
 ];
 
 export function seedDefaultAgents(db: AppDatabase): void {
   const seeded = db
     .prepare("SELECT value FROM settings WHERE key = 'default_agents_seeded_v2'")
     .get() as { value: string } | undefined;
-  if (seeded?.value === "1") {
-    return;
+  if (seeded?.value !== "1") {
+    const insert = db.prepare(
+      `INSERT OR IGNORE INTO agents (id, name, role, system_prompt, provider_id, model, tools_json)
+       VALUES (?, ?, ?, ?, NULL, NULL, ?)`,
+    );
+    for (const agent of DEFAULT_AGENTS) {
+      insert.run(
+        agent.id,
+        agent.name,
+        agent.role,
+        agent.systemPrompt,
+        JSON.stringify(agent.tools),
+      );
+    }
+    db.prepare(
+      `INSERT INTO settings (key, value) VALUES ('default_agents_seeded_v2', '1')
+       ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now')`,
+    ).run();
   }
 
-  const insert = db.prepare(
-    `INSERT OR IGNORE INTO agents (id, name, role, system_prompt, provider_id, model, tools_json)
-     VALUES (?, ?, ?, ?, NULL, NULL, ?)`,
-  );
-  for (const agent of DEFAULT_AGENTS) {
-    insert.run(
-      agent.id,
-      agent.name,
-      agent.role,
-      agent.systemPrompt,
-      JSON.stringify(agent.tools),
-    );
+  // Upgrade builtin-asistan with Stage 6 personal assistant tools if not yet upgraded
+  const upgraded = db
+    .prepare("SELECT value FROM settings WHERE key = 'assistant_tools_upgraded_v1'")
+    .get() as { value: string } | undefined;
+  if (upgraded?.value !== "1") {
+    const assistant = DEFAULT_AGENTS.find((a) => a.id === "builtin-asistan");
+    if (assistant) {
+      db.prepare(
+        `UPDATE agents
+         SET role = ?, system_prompt = ?, tools_json = ?
+         WHERE id = 'builtin-asistan'`,
+      ).run(assistant.role, assistant.systemPrompt, JSON.stringify(ASSISTANT_DEFAULT_TOOLS));
+    }
+    db.prepare(
+      `INSERT INTO settings (key, value) VALUES ('assistant_tools_upgraded_v1', '1')
+       ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now')`,
+    ).run();
   }
-  db.prepare(
-    `INSERT INTO settings (key, value) VALUES ('default_agents_seeded_v2', '1')
-     ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now')`,
-  ).run();
 }

@@ -20,6 +20,7 @@ import {
 } from "./api";
 import { AgentGridStudio, type SecondaryView } from "./components/AgentGridStudio";
 import { AgentsPanel } from "./components/AgentsPanel";
+import { AssistantPanel } from "./components/AssistantPanel";
 import { CliToolsPanel } from "./components/CliToolsPanel";
 import { ComparePanel } from "./components/ComparePanel";
 import { ProvidersPanel } from "./components/ProvidersPanel";
@@ -163,6 +164,9 @@ export function App() {
     }
     if (secondaryView === "rag") {
       return <RagPanel workspaceDir={workspaceDir} onWorkspaceChange={setWorkspaceDir} />;
+    }
+    if (secondaryView === "assistant") {
+      return <AssistantPanel modelOptions={options} workspaceDir={workspaceDir} />;
     }
     if (secondaryView === "workflows") {
       return (

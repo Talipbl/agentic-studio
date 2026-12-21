@@ -586,7 +586,7 @@ function clearMemoryFts(db: AppDatabase, itemId: string): void {
 export function recordMemoryItem(
   db: AppDatabase,
   input: {
-    kind: "chat" | "task" | "decision";
+    kind: "chat" | "task" | "decision" | "note";
     sourceId?: string | null;
     projectId?: string | null;
     title: string;

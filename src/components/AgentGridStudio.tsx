@@ -34,6 +34,7 @@ import {
   type TaskEvaluation,
 } from "../api";
 import { WorkspacePicker } from "./WorkspacePicker";
+import { NotificationCenter } from "./NotificationCenter";
 import { isTauriRuntime } from "../workspace";
 import "../agent-grid.css";
 
@@ -46,7 +47,8 @@ export type SecondaryView =
   | "cli-tools"
   | "compare"
   | "workflows"
-  | "rag";
+  | "rag"
+  | "assistant";
 
 type Props = {
   agents: Agent[];
@@ -2594,6 +2596,14 @@ export function AgentGridStudio({
               >
                 RAG
               </button>
+              <button
+                type="button"
+                className={secondaryView === "assistant" ? "sidebar-mini-btn active" : "sidebar-mini-btn"}
+                onClick={() => onChangeSecondaryView(secondaryView === "assistant" ? null : "assistant")}
+              >
+                Asistan
+              </button>
+              <NotificationCenter />
             </div>
 
             <div className="sidebar-footer">

@@ -56,7 +56,19 @@ export type OllamaStatus = {
 
 export type ModelChoice = { providerId: string; model: string };
 
-export type ToolName = "read_file" | "write_file" | "search_dir" | "run_terminal";
+export type ToolName =
+  | "read_file"
+  | "write_file"
+  | "search_dir"
+  | "run_terminal"
+  | "save_note"
+  | "search_notes"
+  | "add_todo"
+  | "list_todos"
+  | "complete_todo"
+  | "manage_recurring"
+  | "read_calendar"
+  | "recall_memory";
 
 export type ToolInfo = {
   name: ToolName;
@@ -1010,4 +1022,308 @@ export function fetchMemory(query?: string, projectId?: string | null): Promise<
   if (projectId) params.set("projectId", projectId);
   const suffix = params.toString() ? `?${params.toString()}` : "";
   return request(`/memory${suffix}`);
+}
+
+// ---- Stage 6: Personal Assistant & Notifications ----
+
+export type AssistantNote = {
+  id: string;
+  title: string;
+  content: string;
+  tags: string[];
+  pinned: boolean;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type TodoStatus = "open" | "done";
+export type TodoPriority = "low" | "normal" | "high";
+
+export type AssistantTodo = {
+  id: string;
+  title: string;
+  notes: string;
+  status: TodoStatus;
+  priority: TodoPriority;
+  dueAt: string | null;
+  completedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type RecurringSchedule = "daily" | "weekdays" | "weekly" | "monthly";
+
+export type AssistantRecurringTask = {
+  id: string;
+  title: string;
+  description: string;
+  schedule: RecurringSchedule;
+  timeOfDay: string;
+  enabled: boolean;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type CalendarSourceKind = "ics_url" | "ics_file" | "manual";
+
+export type CalendarSource = {
+  id: string;
+  name: string;
+  kind: CalendarSourceKind;
+  sourceUri: string;
+  enabled: boolean;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+};
+
+export type CalendarEvent = {
+  id: string;
+  sourceId: string;
+  sourceName: string;
+  externalUid: string | null;
+  title: string;
+  description: string;
+  location: string;
+  startAt: string;
+  endAt: string | null;
+  allDay: boolean;
+};
+
+export type NotificationKind =
+  | "task_done"
+  | "approval_required"
+  | "recurring_due"
+  | "info"
+  | "error";
+
+export type AppNotification = {
+  id: string;
+  kind: NotificationKind;
+  title: string;
+  body: string;
+  sourceType: string | null;
+  sourceId: string | null;
+  read: boolean;
+  createdAt: string;
+};
+
+export type PendingApproval = {
+  id: string;
+  chatId: string;
+  toolName: ToolName;
+  args: Record<string, unknown>;
+  summary: string;
+  createdAt: string;
+};
+
+export function fetchAssistantNotes(query?: string): Promise<{ notes: AssistantNote[] }> {
+  const q = query?.trim() ? `?q=${encodeURIComponent(query.trim())}` : "";
+  return request(`/assistant/notes${q}`);
+}
+
+export function createAssistantNote(input: {
+  title?: string;
+  content: string;
+  tags?: string[] | string;
+  pinned?: boolean;
+}): Promise<{ note: AssistantNote }> {
+  return request("/assistant/notes", { method: "POST", body: JSON.stringify(input) });
+}
+
+export function updateAssistantNote(
+  id: string,
+  input: { title?: string; content?: string; tags?: string[] | string; pinned?: boolean },
+): Promise<{ note: AssistantNote }> {
+  return request(`/assistant/notes/${id}`, { method: "PUT", body: JSON.stringify(input) });
+}
+
+export function deleteAssistantNote(id: string): Promise<{ ok: boolean }> {
+  return request(`/assistant/notes/${id}`, { method: "DELETE" });
+}
+
+export function fetchAssistantTodos(status: "all" | "open" | "done" = "all"): Promise<{ todos: AssistantTodo[] }> {
+  return request(`/assistant/todos?status=${status}`);
+}
+
+export function createAssistantTodo(input: {
+  title: string;
+  notes?: string;
+  priority?: TodoPriority;
+  dueAt?: string | null;
+}): Promise<{ todo: AssistantTodo }> {
+  return request("/assistant/todos", { method: "POST", body: JSON.stringify(input) });
+}
+
+export function toggleAssistantTodo(id: string): Promise<{ todo: AssistantTodo }> {
+  return request(`/assistant/todos/${id}/toggle`, { method: "POST" });
+}
+
+export function deleteAssistantTodo(id: string): Promise<{ ok: boolean }> {
+  return request(`/assistant/todos/${id}`, { method: "DELETE" });
+}
+
+export function fetchRecurringTasks(): Promise<{ tasks: AssistantRecurringTask[] }> {
+  return request("/assistant/recurring");
+}
+
+export function createRecurringTask(input: {
+  title: string;
+  description?: string;
+  schedule?: RecurringSchedule;
+  timeOfDay?: string;
+}): Promise<{ task: AssistantRecurringTask }> {
+  return request("/assistant/recurring", { method: "POST", body: JSON.stringify(input) });
+}
+
+export function updateRecurringTask(
+  id: string,
+  input: {
+    title?: string;
+    description?: string;
+    schedule?: RecurringSchedule;
+    timeOfDay?: string;
+    enabled?: boolean;
+  },
+): Promise<{ task: AssistantRecurringTask }> {
+  return request(`/assistant/recurring/${id}`, { method: "PUT", body: JSON.stringify(input) });
+}
+
+export function runRecurringTaskNow(id: string): Promise<{ task: AssistantRecurringTask; todo: AssistantTodo }> {
+  return request(`/assistant/recurring/${id}/run`, { method: "POST" });
+}
+
+export function deleteRecurringTask(id: string): Promise<{ ok: boolean }> {
+  return request(`/assistant/recurring/${id}`, { method: "DELETE" });
+}
+
+export function fetchCalendarSources(): Promise<{ sources: CalendarSource[] }> {
+  return request("/assistant/calendar/sources");
+}
+
+export function createCalendarSource(input: {
+  name: string;
+  kind: CalendarSourceKind;
+  sourceUri?: string;
+}): Promise<{ source: CalendarSource; imported: number }> {
+  return request("/assistant/calendar/sources", { method: "POST", body: JSON.stringify(input) });
+}
+
+export function syncCalendarSource(id: string): Promise<{ source: CalendarSource; imported: number }> {
+  return request(`/assistant/calendar/sources/${id}/sync`, { method: "POST" });
+}
+
+export function deleteCalendarSource(id: string): Promise<{ ok: boolean }> {
+  return request(`/assistant/calendar/sources/${id}`, { method: "DELETE" });
+}
+
+export function fetchCalendarEvents(days = 14): Promise<{
+  connected: boolean;
+  sourceCount: number;
+  events: CalendarEvent[];
+}> {
+  return request(`/assistant/calendar/events?days=${days}`);
+}
+
+export function createCalendarEvent(input: {
+  title: string;
+  startAt: string;
+  endAt?: string;
+  location?: string;
+  description?: string;
+  allDay?: boolean;
+}): Promise<{ event: CalendarEvent }> {
+  return request("/assistant/calendar/events", { method: "POST", body: JSON.stringify(input) });
+}
+
+export function deleteCalendarEvent(id: string): Promise<{ ok: boolean }> {
+  return request(`/assistant/calendar/events/${id}`, { method: "DELETE" });
+}
+
+export function fetchNotifications(): Promise<{
+  notifications: AppNotification[];
+  pendingApprovals: PendingApproval[];
+}> {
+  return request("/notifications");
+}
+
+export function markNotificationRead(id: string): Promise<{ ok: boolean }> {
+  return request(`/notifications/${id}/read`, { method: "POST" });
+}
+
+export function markAllNotificationsRead(): Promise<{ ok: boolean; updated: number }> {
+  return request("/notifications/read-all", { method: "POST" });
+}
+
+export function clearNotifications(): Promise<{ ok: boolean; deleted: number }> {
+  return request("/notifications", { method: "DELETE" });
+}
+
+export function subscribeNotificationsStream(
+  onNotification: (notification: AppNotification) => void,
+): () => void {
+  let closed = false;
+  let controller: AbortController | null = null;
+  let retryTimer: number | null = null;
+
+  const connect = async () => {
+    if (closed) return;
+    controller = new AbortController();
+    try {
+      const response = await fetch(`${BACKEND_URL}/notifications/stream`, {
+        signal: controller.signal,
+      });
+      if (!response.ok || !response.body) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (!closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let idx = buffer.indexOf("\n");
+        while (idx !== -1) {
+          const line = buffer.slice(0, idx).trim();
+          buffer = buffer.slice(idx + 1);
+          if (line.startsWith("data:")) {
+            try {
+              const payload = JSON.parse(line.slice(5).trim()) as {
+                type?: string;
+                notification?: AppNotification;
+              };
+              if (payload.type === "notification" && payload.notification) {
+                onNotification(payload.notification);
+              }
+            } catch {
+              // ignore parse error
+            }
+          }
+          idx = buffer.indexOf("\n");
+        }
+      }
+    } catch {
+      // reconnect below
+    }
+
+    if (!closed) {
+      retryTimer = window.setTimeout(() => {
+        void connect();
+      }, 3000);
+    }
+  };
+
+  void connect();
+
+  return () => {
+    closed = true;
+    controller?.abort();
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+    }
+  };
 }

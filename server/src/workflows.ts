@@ -325,7 +325,7 @@ export async function executeStepTarget(
     for (const tc of toolCalls) {
       const allowed = safeTools.includes(tc.name as ToolName);
       const res = allowed
-        ? await executeTool(tc.name as ToolName, tc.args, workspaceDir)
+        ? await executeTool(tc.name as ToolName, tc.args, workspaceDir, db)
         : { ok: false, output: `Akış adımında "${tc.name}" aracı otomatik çalıştırılamaz.` };
       history.push({
         role: "tool",

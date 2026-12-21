@@ -36,7 +36,44 @@ import {
   type ToolName,
 } from "./agents.ts";
 import { executeTool, getToolDefinitions, isRiskyTool } from "./tools.ts";
-import { describeApproval, requestApproval, resolveApproval } from "./approvals.ts";
+import {
+  describeApproval,
+  listPendingApprovals,
+  requestApproval,
+  resolveApproval,
+} from "./approvals.ts";
+import {
+  checkDueRecurringTasks,
+  createCalendarSource,
+  createManualCalendarEvent,
+  createNote,
+  createRecurringTask,
+  createTodo,
+  deleteCalendarEvent,
+  deleteCalendarSource,
+  deleteNote,
+  deleteRecurringTask,
+  deleteTodo,
+  listCalendarSources,
+  listNotes,
+  listRecurringTasks,
+  listTodos,
+  listUpcomingEvents,
+  runRecurringTaskNow,
+  syncCalendarSource,
+  toggleTodo,
+  updateNote,
+  updateRecurringTask,
+  updateTodo,
+} from "./assistant.ts";
+import {
+  clearNotifications,
+  createNotification,
+  listNotifications,
+  markAllNotificationsRead,
+  markNotificationRead,
+  subscribeNotifications,
+} from "./notifications.ts";
 import {
   getAdapter,
   getAllAdapterStatuses,
@@ -246,6 +283,10 @@ app.post("/workspace/pick", async (c) => {
   }
 });
 
+app.get("/approvals/pending", (c) => {
+  return c.json({ approvals: listPendingApprovals() });
+});
+
 app.post("/approvals/:id", async (c) => {
   const body = await c.req.json<{ approved?: unknown }>().catch(() => null);
   if (!body || typeof body.approved !== "boolean") {
@@ -427,6 +468,205 @@ app.get("/memory", (c) => {
   const query = c.req.query("q")?.trim() ?? "";
   const projectId = c.req.query("projectId")?.trim() || null;
   return c.json({ items: searchMemory(db, { query: query || "bellek", projectId, limit: 8 }) });
+});
+
+// ---- Personal Assistant (Stage 6: RAG-40, RAG-41, RAG-42) ----
+
+app.get("/assistant/notes", (c) => {
+  const q = c.req.query("q") ?? "";
+  return c.json({ notes: listNotes(db, q || undefined) });
+});
+
+app.post("/assistant/notes", async (c) => {
+  const body = await c.req
+    .json<{ title?: unknown; content?: unknown; tags?: unknown; pinned?: unknown }>()
+    .catch(() => null);
+  const note = createNote(db, body ?? {});
+  return c.json({ note }, 201);
+});
+
+app.put("/assistant/notes/:id", async (c) => {
+  const body = await c.req
+    .json<{ title?: unknown; content?: unknown; tags?: unknown; pinned?: unknown }>()
+    .catch(() => null);
+  const note = updateNote(db, c.req.param("id"), body ?? {});
+  return note ? c.json({ note }) : notFound(c, "Not bulunamadı.");
+});
+
+app.delete("/assistant/notes/:id", (c) => {
+  const removed = deleteNote(db, c.req.param("id"));
+  return removed ? c.json({ ok: true }) : notFound(c, "Not bulunamadı.");
+});
+
+app.get("/assistant/todos", (c) => {
+  const status = c.req.query("status");
+  const filter = status === "open" || status === "done" ? status : "all";
+  return c.json({ todos: listTodos(db, filter) });
+});
+
+app.post("/assistant/todos", async (c) => {
+  const body = await c.req
+    .json<{ title?: unknown; notes?: unknown; priority?: unknown; dueAt?: unknown }>()
+    .catch(() => null);
+  const todo = createTodo(db, body ?? {});
+  return c.json({ todo }, 201);
+});
+
+app.put("/assistant/todos/:id", async (c) => {
+  const body = await c.req
+    .json<{ title?: unknown; notes?: unknown; status?: unknown; priority?: unknown; dueAt?: unknown }>()
+    .catch(() => null);
+  const todo = updateTodo(db, c.req.param("id"), body ?? {});
+  return todo ? c.json({ todo }) : notFound(c, "Yapılacak bulunamadı.");
+});
+
+app.post("/assistant/todos/:id/toggle", (c) => {
+  const todo = toggleTodo(db, c.req.param("id"));
+  return todo ? c.json({ todo }) : notFound(c, "Yapılacak bulunamadı.");
+});
+
+app.delete("/assistant/todos/:id", (c) => {
+  const removed = deleteTodo(db, c.req.param("id"));
+  return removed ? c.json({ ok: true }) : notFound(c, "Yapılacak bulunamadı.");
+});
+
+app.get("/assistant/recurring", (c) => {
+  return c.json({ tasks: listRecurringTasks(db) });
+});
+
+app.post("/assistant/recurring", async (c) => {
+  const body = await c.req
+    .json<{
+      title?: unknown;
+      description?: unknown;
+      schedule?: unknown;
+      timeOfDay?: unknown;
+      enabled?: unknown;
+    }>()
+    .catch(() => null);
+  const task = createRecurringTask(db, body ?? {});
+  return c.json({ task }, 201);
+});
+
+app.put("/assistant/recurring/:id", async (c) => {
+  const body = await c.req
+    .json<{
+      title?: unknown;
+      description?: unknown;
+      schedule?: unknown;
+      timeOfDay?: unknown;
+      enabled?: unknown;
+    }>()
+    .catch(() => null);
+  const task = updateRecurringTask(db, c.req.param("id"), body ?? {});
+  return task ? c.json({ task }) : notFound(c, "Tekrarlayan görev bulunamadı.");
+});
+
+app.post("/assistant/recurring/:id/run", (c) => {
+  const res = runRecurringTaskNow(db, c.req.param("id"));
+  return res ? c.json(res) : notFound(c, "Tekrarlayan görev bulunamadı.");
+});
+
+app.delete("/assistant/recurring/:id", (c) => {
+  const removed = deleteRecurringTask(db, c.req.param("id"));
+  return removed ? c.json({ ok: true }) : notFound(c, "Tekrarlayan görev bulunamadı.");
+});
+
+app.get("/assistant/calendar/sources", (c) => {
+  return c.json({ sources: listCalendarSources(db) });
+});
+
+app.post("/assistant/calendar/sources", async (c) => {
+  const body = await c.req
+    .json<{ name?: unknown; kind?: unknown; sourceUri?: unknown }>()
+    .catch(() => null);
+  const result = await createCalendarSource(db, body ?? {});
+  return c.json(result, 201);
+});
+
+app.post("/assistant/calendar/sources/:id/sync", async (c) => {
+  const result = await syncCalendarSource(db, c.req.param("id"));
+  return c.json(result);
+});
+
+app.delete("/assistant/calendar/sources/:id", (c) => {
+  const removed = deleteCalendarSource(db, c.req.param("id"));
+  return removed ? c.json({ ok: true }) : notFound(c, "Takvim kaynağı bulunamadı.");
+});
+
+app.get("/assistant/calendar/events", (c) => {
+  const daysRaw = Number(c.req.query("days") ?? 14);
+  const days = Number.isFinite(daysRaw) && daysRaw > 0 ? daysRaw : 14;
+  return c.json(listUpcomingEvents(db, { days }));
+});
+
+app.post("/assistant/calendar/events", async (c) => {
+  const body = await c.req
+    .json<{
+      sourceId?: unknown;
+      title?: unknown;
+      description?: unknown;
+      location?: unknown;
+      startAt?: unknown;
+      endAt?: unknown;
+      allDay?: unknown;
+    }>()
+    .catch(() => null);
+  const event = createManualCalendarEvent(db, body ?? {});
+  return c.json({ event }, 201);
+});
+
+app.delete("/assistant/calendar/events/:id", (c) => {
+  const removed = deleteCalendarEvent(db, c.req.param("id"));
+  return removed ? c.json({ ok: true }) : notFound(c, "Etkinlik bulunamadı.");
+});
+
+// ---- Notifications (Stage 6: RAG-43) ----
+
+app.get("/notifications", (c) => {
+  const unreadOnly = c.req.query("unread") === "1";
+  return c.json({
+    notifications: listNotifications(db, { unreadOnly, limit: 60 }),
+    pendingApprovals: listPendingApprovals(),
+  });
+});
+
+app.get("/notifications/stream", (c) => {
+  return streamSSE(c, async (stream) => {
+    await stream.writeSSE({ data: JSON.stringify({ type: "ready" }) });
+
+    const unsubscribe = subscribeNotifications((notification) => {
+      void stream
+        .writeSSE({ data: JSON.stringify({ type: "notification", notification }) })
+        .catch(() => undefined);
+    });
+
+    const keepAlive = setInterval(() => {
+      void stream.writeSSE({ data: JSON.stringify({ type: "ping" }) }).catch(() => undefined);
+    }, 25_000);
+
+    await new Promise<void>((resolve) => {
+      c.req.raw.signal.addEventListener("abort", () => resolve(), { once: true });
+    });
+
+    clearInterval(keepAlive);
+    unsubscribe();
+  });
+});
+
+app.post("/notifications/:id/read", (c) => {
+  const ok = markNotificationRead(db, c.req.param("id"));
+  return ok ? c.json({ ok: true }) : notFound(c, "Bildirim bulunamadı.");
+});
+
+app.post("/notifications/read-all", (c) => {
+  const updated = markAllNotificationsRead(db);
+  return c.json({ ok: true, updated });
+});
+
+app.delete("/notifications", (c) => {
+  const deleted = clearNotifications(db);
+  return c.json({ ok: true, deleted });
 });
 
 app.delete("/projects/:id/decisions/:decisionId", (c) => {
@@ -635,6 +875,15 @@ app.post("/workflows/:id/run", async (c) => {
         fallbackModel,
       },
       async (event) => {
+        if (event.type === "run_done") {
+          createNotification(db, {
+            kind: "task_done",
+            title: `İş akışı tamamlandı: ${workflow.name}`,
+            body: input.slice(0, 140),
+            sourceType: "workflow",
+            sourceId: event.runId,
+          });
+        }
         await send(event as unknown as Record<string, unknown>);
       },
     );
@@ -864,10 +1113,25 @@ app.post("/orchestrator/execute", async (c) => {
     const send = (payload: Record<string, unknown>) =>
       stream.writeSSE({ data: JSON.stringify(payload) });
 
+    let activeRunId: string | null = null;
     await executeOrchestration(
       db,
       { plan, workspaceDir, projectId, signal: c.req.raw.signal, ...readRagFields(body) },
       async (event) => {
+        if (event.type === "run_started") {
+          activeRunId = event.runId;
+        } else if (event.type === "orchestration_done") {
+          createNotification(db, {
+            kind: event.status === "failed" ? "error" : "task_done",
+            title:
+              event.status === "completed"
+                ? `Görev bitti: ${plan.task.slice(0, 72)}`
+                : `Görev sonlandı (${event.status}): ${plan.task.slice(0, 60)}`,
+            body: event.finalOutput ? event.finalOutput.slice(0, 140) : `Durum: ${event.status}`,
+            sourceType: "orchestrator",
+            sourceId: activeRunId,
+          });
+        }
         await send(event as unknown as Record<string, unknown>);
       },
     );
@@ -1261,12 +1525,20 @@ app.post("/chats/:id/messages", async (c) => {
               args: tc.args,
               signal: c.req.raw.signal,
             });
+            const approvalSummary = describeApproval(toolName, tc.args);
+            createNotification(db, {
+              kind: "approval_required",
+              title: "Onay bekleniyor",
+              body: approvalSummary,
+              sourceType: "approval",
+              sourceId: approval.id,
+            });
             await send({
               type: "approval_required",
               approvalId: approval.id,
               toolName,
               args: tc.args,
-              summary: describeApproval(toolName, tc.args),
+              summary: approvalSummary,
             });
             const approved = await approval.promise;
             if (c.req.raw.signal.aborted) {
@@ -1275,10 +1547,10 @@ app.post("/chats/:id/messages", async (c) => {
             if (!approved) {
               result = { ok: false, output: "Kullanıcı bu işlemi reddetti." };
             } else {
-              result = await executeTool(toolName, tc.args, workspaceDir);
+              result = await executeTool(toolName, tc.args, workspaceDir, db);
             }
           } else {
-            result = await executeTool(tc.name as ToolName, tc.args, workspaceDir);
+            result = await executeTool(tc.name as ToolName, tc.args, workspaceDir, db);
           }
 
           await send({
@@ -1320,6 +1592,8 @@ app.post("/chats/:id/messages", async (c) => {
   });
 });
 
+let recurringTimer: ReturnType<typeof setInterval> | null = null;
+
 const server = serve(
   {
     fetch: app.fetch,
@@ -1331,10 +1605,22 @@ const server = serve(
     void ensureRagSidecar().then((ok) => {
       console.log(ok ? "Python RAG yan servisi hazır: http://127.0.0.1:47822" : "Python RAG yok; Node SQLite FTS kullanılacak.");
     });
+    checkDueRecurringTasks(db);
+    recurringTimer = setInterval(() => {
+      try {
+        checkDueRecurringTasks(db);
+      } catch (err) {
+        console.error("Tekrarlayan görev kontrolü hatası:", err);
+      }
+    }, 60_000);
   },
 );
 
 function shutdown() {
+  if (recurringTimer) {
+    clearInterval(recurringTimer);
+    recurringTimer = null;
+  }
   stopRagSidecar();
   server.close();
   db.close();

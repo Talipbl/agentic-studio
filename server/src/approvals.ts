@@ -6,8 +6,19 @@ type PendingApproval = {
   chatId: string;
   toolName: ToolName;
   args: Record<string, unknown>;
+  summary: string;
+  createdAt: string;
   resolve: (approved: boolean) => void;
   timer: ReturnType<typeof setTimeout>;
+};
+
+export type PendingApprovalView = {
+  id: string;
+  chatId: string;
+  toolName: ToolName;
+  args: Record<string, unknown>;
+  summary: string;
+  createdAt: string;
 };
 
 const APPROVAL_TIMEOUT_MS = 5 * 60_000;
@@ -59,12 +70,25 @@ export function requestApproval(input: {
       chatId: input.chatId,
       toolName: input.toolName,
       args: input.args,
+      summary: describeApproval(input.toolName, input.args),
+      createdAt: new Date().toISOString(),
       resolve: finish,
       timer,
     });
   });
 
   return { id, promise };
+}
+
+export function listPendingApprovals(): PendingApprovalView[] {
+  return Array.from(pending.values()).map((item) => ({
+    id: item.id,
+    chatId: item.chatId,
+    toolName: item.toolName,
+    args: item.args,
+    summary: item.summary,
+    createdAt: item.createdAt,
+  }));
 }
 
 export function resolveApproval(id: string, approved: boolean): boolean {
