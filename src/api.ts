@@ -1,4 +1,6 @@
-export const BACKEND_URL = "http://127.0.0.1:47821";
+export const BACKEND_URL =
+  (import.meta.env.VITE_BACKEND_URL as string | undefined)?.replace(/\/+$/, "") ||
+  "http://127.0.0.1:47821";
 
 export type HealthResponse = {
   status: string;
@@ -68,7 +70,9 @@ export type ToolName =
   | "complete_todo"
   | "manage_recurring"
   | "read_calendar"
-  | "recall_memory";
+  | "recall_memory"
+  | "open_new_chat"
+  | "update_agent_instructions";
 
 export type ToolInfo = {
   name: ToolName;
@@ -139,6 +143,7 @@ export type ProjectDecision = {
 
 export type SingleNodeRunEvent =
   | { type: "start"; resolvedModel: string }
+  | { type: "session"; sessionId: string }
   | { type: "delta"; text: string }
   | { type: "done"; output: string; latencyMs: number; resolvedModel: string }
   | { type: "error"; message: string; latencyMs: number };
@@ -601,6 +606,21 @@ export type OrchestratorPreset = {
   createdAt: string;
 };
 
+export type ExistingGridAgent = {
+  id: string;
+  name: string;
+  role: string;
+  targetType?: StepTargetType | null;
+  targetId?: string | null;
+  providerId?: string | null;
+  model?: string | null;
+  targetLabel?: string | null;
+  status: string;
+  externalSessionId?: string | null;
+  lastOutput?: string;
+  conversationHistory?: Array<{ role: "user" | "assistant"; content: string }>;
+};
+
 export type PlannedStep = {
   id: string;
   name: string;
@@ -617,6 +637,12 @@ export type PlannedStep = {
   parentStepId?: string | null;
   dependsOn?: string[];
   isSubAgent?: boolean;
+  depth?: number;
+  checkAfterSec?: number;
+  action?: "spawn" | "continue";
+  existingNodeId?: string | null;
+  externalSessionId?: string | null;
+  connectFromNodeIds?: string[];
 };
 
 export type OrchestratorPlan = {
@@ -627,6 +653,8 @@ export type OrchestratorPlan = {
   decidedBy: "manager_auto" | "manager_model" | "preset" | "user_override";
   presetName: string | null;
   reasoning: string;
+  preserveGrid?: boolean;
+  directReply?: string | null;
   steps: PlannedStep[];
   relevantProfiles: CapabilityProfile[];
   managerMode?: "auto" | "explicit";
@@ -652,17 +680,106 @@ export type PriorStepContext = {
   output: string;
 };
 
+export type ManagerAction =
+  | {
+      id: string;
+      type: "open_new_chat";
+      title: string;
+      initialMessage?: string;
+      autoStart?: boolean;
+      contextSummary?: string;
+      reason: string;
+    }
+  | {
+      id: string;
+      type: "update_agent_instructions";
+      agentId: string;
+      agentName: string;
+      currentSystemPrompt: string;
+      newSystemPrompt: string;
+      reason: string;
+    };
+
 export type OrchestrationEvent =
   | { type: "run_started"; runId: string }
+  | { type: "manager_planning"; phase: "planning" | "intervening"; message: string }
   | { type: "manager_intervention"; note: string; plan: OrchestratorPlan }
   | { type: "plan_ready"; plan: OrchestratorPlan }
+  | {
+      type: "manager_action_approval";
+      approvalId: string;
+      action: ManagerAction;
+      summary: string;
+    }
+  | {
+      type: "manager_action_result";
+      approvalId: string;
+      action: ManagerAction;
+      approved: boolean;
+      ok: boolean;
+      output: string;
+      createdChatId?: string;
+    }
   | { type: "subagent_spawned"; parentStepIndex: number; stepIndex: number; step: PlannedStep }
+  | {
+      type: "subagent_continued";
+      parentStepIndex: number;
+      stepIndex: number;
+      instruction: string;
+      turn: number;
+    }
   | { type: "step_waiting"; stepIndex: number; waitingFor: number[]; reason: string }
   | { type: "step_start"; stepIndex: number; step: PlannedStep }
+  | {
+      type: "step_session";
+      stepIndex: number;
+      externalSessionId: string;
+      existingNodeId?: string | null;
+    }
   | { type: "step_delta"; stepIndex: number; text: string }
+  | { type: "step_activity"; stepIndex: number; text: string }
+  | { type: "step_cli_chunk"; stepIndex: number; stream: "stdout" | "stderr"; text: string }
   | { type: "step_done"; stepIndex: number; output: string; latencyMs: number }
   | { type: "step_stopped"; stepIndex: number; partialOutput: string; reason: string; latencyMs: number }
   | { type: "step_error"; stepIndex: number; message: string; latencyMs: number }
+  | {
+      type: "manager_supervision";
+      stepIndex: number;
+      supervisorName?: string;
+      parentStepIndex?: number | null;
+      action: "wait" | "revise_and_restart" | "cancel_and_reassign" | "abort_step";
+      reason: string;
+      elapsedMs: number;
+      silentMs: number;
+      nextCheckSec?: number;
+      newTargetLabel?: string;
+    }
+  | {
+      type: "step_reassigned";
+      stepIndex: number;
+      step: PlannedStep;
+      reason: string;
+      attempt: number;
+    }
+  | {
+      type: "step_appended";
+      stepIndex: number;
+      step: PlannedStep;
+      dependsOnIndices: number[];
+      reason: string;
+    }
+  | {
+      type: "manager_live_reply";
+      message: string;
+      action: string;
+    }
+  | {
+      type: "open_new_session_requested";
+      title: string;
+      initialTask: string;
+      autoStart: boolean;
+      contextSummary?: string;
+    }
   | {
       type: "evaluation_recorded";
       stepIndex: number;
@@ -737,10 +854,83 @@ export function planTask(input: {
   return request("/orchestrator/plan", { method: "POST", body: JSON.stringify(input) });
 }
 
+export type SequencedOrchestrationEvent = OrchestrationEvent & { _seq?: number };
+
+export type ActiveStudioRunSummary = {
+  runId: string;
+  studioSessionId: string | null;
+  task: string;
+  status: "running" | "completed" | "failed" | "stopped";
+  startedAt: number;
+  finishedAt: number | null;
+  lastSeq: number;
+  steps: Array<{
+    stepIndex: number;
+    stepId: string;
+    name: string;
+    targetLabel: string;
+    status: string;
+    bytesStreamed: number;
+  }>;
+};
+
+async function consumeOrchestrationSse(
+  response: Response,
+  onEvent: (event: SequencedOrchestrationEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!response.body) {
+    throw new Error("Akış gövdesi alınamadı.");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let receivedTerminal = false;
+
+  const processBlock = (block: string) => {
+    for (const line of block.split("\n")) {
+      if (line.startsWith("data:")) {
+        const raw = line.slice(5).trim();
+        if (!raw) continue;
+        const parsed = JSON.parse(raw) as SequencedOrchestrationEvent;
+        if (parsed.type === "orchestration_done") {
+          receivedTerminal = true;
+        }
+        onEvent(parsed);
+      }
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) {
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        processBlock(buffer);
+      }
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+
+    let boundary = buffer.indexOf("\n\n");
+    while (boundary !== -1) {
+      const block = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      processBlock(block);
+      boundary = buffer.indexOf("\n\n");
+    }
+  }
+
+  if (!receivedTerminal && !signal?.aborted) {
+    throw new Error("Akış bağlantısı görev tamamlanmadan kesildi.");
+  }
+}
+
 async function streamOrchestrationEndpoint(
   path: string,
   payload: Record<string, unknown>,
-  onEvent: (event: OrchestrationEvent) => void,
+  onEvent: (event: SequencedOrchestrationEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
   const response = await fetch(`${BACKEND_URL}${path}`, {
@@ -755,41 +945,52 @@ async function streamOrchestrationEndpoint(
     throw new Error(data?.error ?? `Yönetici görevi başlatılamadı (${response.status}).`);
   }
 
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
+  await consumeOrchestrationSse(response, onEvent, signal);
+}
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) {
-      break;
-    }
-    buffer += decoder.decode(value, { stream: true });
+export function fetchStudioSessionActiveRun(
+  sessionId: string,
+): Promise<{ run: ActiveStudioRunSummary | null }> {
+  return request(`/studio/sessions/${encodeURIComponent(sessionId)}/active-run`);
+}
 
-    let boundary = buffer.indexOf("\n\n");
-    while (boundary !== -1) {
-      const block = buffer.slice(0, boundary);
-      buffer = buffer.slice(boundary + 2);
-      for (const line of block.split("\n")) {
-        if (line.startsWith("data:")) {
-          onEvent(JSON.parse(line.slice(5).trim()) as OrchestrationEvent);
-        }
-      }
-      boundary = buffer.indexOf("\n\n");
-    }
+export async function attachStudioSessionStream(
+  sessionId: string,
+  options: { afterSeq?: number; runId?: string | null },
+  onEvent: (event: SequencedOrchestrationEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const params = new URLSearchParams();
+  if (options.afterSeq && options.afterSeq > 0) {
+    params.set("afterSeq", String(options.afterSeq));
   }
+  if (options.runId) {
+    params.set("runId", options.runId);
+  }
+  const qs = params.toString();
+  const response = await fetch(
+    `${BACKEND_URL}/studio/sessions/${encodeURIComponent(sessionId)}/stream${qs ? `?${qs}` : ""}`,
+    { method: "GET", signal },
+  );
+  if (!response.ok || !response.body) {
+    const data = (await response.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(data?.error ?? `Oturum akışına bağlanılamadı (${response.status}).`);
+  }
+  await consumeOrchestrationSse(response, onEvent, signal);
 }
 
 export function executePlan(
   payload: {
+    studioSessionId?: string | null;
     task?: string;
     workspaceDir?: string;
     presetId?: string | null;
     projectId?: string | null;
+    existingAgents?: ExistingGridAgent[];
     plan?: OrchestratorPlan;
   } & ManagerRequest &
     RagRequest,
-  onEvent: (event: OrchestrationEvent) => void,
+  onEvent: (event: SequencedOrchestrationEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
   return streamOrchestrationEndpoint(
@@ -802,15 +1003,17 @@ export function executePlan(
 
 export function interveneOrchestration(
   payload: {
+    studioSessionId?: string | null;
     originalTask: string;
     intervention: string;
     priorSteps: PriorStepContext[];
+    existingAgents?: ExistingGridAgent[];
     workspaceDir?: string;
     presetId?: string | null;
     projectId?: string | null;
   } & ManagerRequest &
     RagRequest,
-  onEvent: (event: OrchestrationEvent) => void,
+  onEvent: (event: SequencedOrchestrationEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
   return streamOrchestrationEndpoint(
@@ -823,12 +1026,15 @@ export function interveneOrchestration(
 
 export async function runSingleNode(
   payload: {
+    nodeId?: string | null;
     nodeName: string;
     role: string;
     systemPrompt: string;
     agentId?: string | null;
     providerId?: string | null;
     model?: string | null;
+    externalSessionId?: string | null;
+    conversationHistory?: Array<{ role: "user" | "assistant"; content: string }>;
     prompt: string;
     upstreamOutputs?: Array<{ name: string; role?: string; output: string }>;
     workspaceDir?: string;
@@ -852,23 +1058,44 @@ export async function runSingleNode(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let receivedTerminal = false;
+
+  const processBlock = (block: string) => {
+    for (const line of block.split("\n")) {
+      if (line.startsWith("data:")) {
+        const raw = line.slice(5).trim();
+        if (!raw) continue;
+        const parsed = JSON.parse(raw) as SingleNodeRunEvent;
+        if (parsed.type === "done" || parsed.type === "error") {
+          receivedTerminal = true;
+        }
+        onEvent(parsed);
+      }
+    }
+  };
 
   while (true) {
     const { value, done } = await reader.read();
-    if (done) break;
+    if (done) {
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        processBlock(buffer);
+      }
+      break;
+    }
     buffer += decoder.decode(value, { stream: true });
 
     let boundary = buffer.indexOf("\n\n");
     while (boundary !== -1) {
       const block = buffer.slice(0, boundary);
       buffer = buffer.slice(boundary + 2);
-      for (const line of block.split("\n")) {
-        if (line.startsWith("data:")) {
-          onEvent(JSON.parse(line.slice(5).trim()) as SingleNodeRunEvent);
-        }
-      }
+      processBlock(block);
       boundary = buffer.indexOf("\n\n");
     }
+  }
+
+  if (!receivedTerminal && !signal?.aborted) {
+    throw new Error("Ajan akış bağlantısı yanıt tamamlanmadan kesildi.");
   }
 }
 
@@ -876,8 +1103,35 @@ export function cancelOrchestrationRun(runId: string): Promise<{ ok: boolean }> 
   return request(`/orchestrator/runs/${runId}/cancel`, { method: "POST" });
 }
 
+export function fetchStudioSessions<T = Record<string, unknown>>(): Promise<{ sessions: T[] }> {
+  return request("/studio/sessions");
+}
+
+export function saveStudioSession(id: string, snapshot: Record<string, unknown>): Promise<{ ok: boolean }> {
+  return request(`/studio/sessions/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify(snapshot),
+  });
+}
+
+export function deleteStudioSessionApi(id: string): Promise<{ ok: boolean }> {
+  return request(`/studio/sessions/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
 export function cancelOrchestrationStep(runId: string, stepIndex: number): Promise<{ ok: boolean }> {
   return request(`/orchestrator/runs/${runId}/steps/${stepIndex}/cancel`, { method: "POST" });
+}
+
+export function sendActiveRunMessage(
+  runId: string,
+  message: string,
+): Promise<{ ok: boolean; action: string; reply: string }> {
+  return request(`/orchestrator/runs/${encodeURIComponent(runId)}/message`, {
+    method: "POST",
+    body: JSON.stringify({ message }),
+  });
 }
 
 export function syncCliToolModels(

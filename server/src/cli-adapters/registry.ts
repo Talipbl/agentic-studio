@@ -195,9 +195,13 @@ export async function runCliText(
     workspaceDir: string;
     model?: string | null;
     mode?: "agent" | "plan" | "ask";
+    sessionId?: string | null;
     signal: AbortSignal;
     timeoutMs?: number;
     onDelta?: (text: string) => Promise<void> | void;
+    onActivity?: (text: string) => Promise<void> | void;
+    onRaw?: (stream: "stdout" | "stderr", text: string) => Promise<void> | void;
+    onSession?: (sessionId: string) => Promise<void> | void;
   },
 ): Promise<string> {
   const adapter = getAdapter(toolId);
@@ -210,13 +214,26 @@ export async function runCliText(
     workspaceDir: input.workspaceDir,
     model: input.model && input.model !== "default" ? input.model : null,
     mode: input.mode,
+    sessionId: input.sessionId ?? null,
     signal: input.signal,
     timeoutMs: input.timeoutMs,
   })) {
-    if (ev.type === "delta") {
+    if (ev.type === "session") {
+      if (input.onSession) {
+        await input.onSession(ev.sessionId);
+      }
+    } else if (ev.type === "delta") {
       output += ev.text;
       if (input.onDelta) {
         await input.onDelta(ev.text);
+      }
+    } else if (ev.type === "activity") {
+      if (input.onActivity) {
+        await input.onActivity(ev.text);
+      }
+    } else if (ev.type === "raw") {
+      if (input.onRaw) {
+        await input.onRaw(ev.stream, ev.text);
       }
     } else if (ev.type === "error") {
       throw new Error(ev.message);

@@ -64,7 +64,6 @@ export function App() {
     setOllama(ollamaRes);
     setAgents(agentRes.agents);
     setAvailableTools(toolsRes.tools);
-    setWorkspaceDir((cur) => cur || toolsRes.defaultWorkspaceDir);
     setCliTools(cliRes.tools);
     setOrchestratorSettings(orchRes);
 
@@ -199,6 +198,7 @@ export function App() {
       secondaryView={secondaryView}
       onChangeSecondaryView={setSecondaryView}
       renderSecondaryPanel={renderSecondaryPanel}
+      onRefreshAgents={() => loadWorkspaceMeta()}
     />
   );
 }

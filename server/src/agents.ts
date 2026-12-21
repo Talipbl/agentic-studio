@@ -16,6 +16,8 @@ export const TOOL_NAMES = [
   "manage_recurring",
   "read_calendar",
   "recall_memory",
+  "open_new_chat",
+  "update_agent_instructions",
 ] as const;
 export type ToolName = (typeof TOOL_NAMES)[number];
 
@@ -98,6 +100,18 @@ export const AVAILABLE_TOOLS: ToolInfo[] = [
     label: "Bellekten hatırla",
     description: "Önceki sohbet ve not belleğinde arama yapar.",
     requiresApproval: false,
+  },
+  {
+    name: "open_new_chat",
+    label: "Yeni sohbet aç",
+    description: "Yeni bir sohbet penceresi/oturumu açar (onay gerektirir).",
+    requiresApproval: true,
+  },
+  {
+    name: "update_agent_instructions",
+    label: "Ajan talimatı düzenle",
+    description: "Diğer ajanların sistem talimatlarını günceller (onay gerektirir).",
+    requiresApproval: true,
   },
 ];
 
@@ -286,8 +300,8 @@ const DEFAULT_AGENTS: Array<{
     name: "Yönetici Ajan",
     role: "Otonom Yönlendirici",
     systemPrompt:
-      "Sen çok-ajanlı çalışma alanının yönetici ajanısın. Görevleri analiz eder, uygun kanal/ajan/modelleri seçer, gerektiğinde paralel alt ajanlar ve uzlaştırma adımları planlar, kullanıcı müdahalelerini değerlendirir ve proje kararlarına uyumu gözetirsin.",
-    tools: ["read_file", "search_dir"],
+      "Sen çok-ajanlı çalışma alanının yönetici ajanısın. Görevleri analiz eder, uygun kanal/ajan/modelleri seçer, gerektiğinde paralel alt ajanlar ve uzlaştırma adımları planlar, kullanıcı müdahalelerini değerlendirir ve proje kararlarına uyumu gözetirsin. Kullanıcı onayıyla yeni bir sohbet penceresi açabilir ve diğer ajanların sistem talimatlarını düzenleyebilirsin.",
+    tools: ["read_file", "search_dir", "open_new_chat", "update_agent_instructions"],
   },
   {
     id: "builtin-kodcu",
@@ -398,6 +412,27 @@ export function seedDefaultAgents(db: AppDatabase): void {
     }
     db.prepare(
       `INSERT INTO settings (key, value) VALUES ('assistant_tools_upgraded_v1', '1')
+       ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now')`,
+    ).run();
+  }
+
+  // Upgrade builtin-yonetici with manager action tools (open_new_chat, update_agent_instructions)
+  const managerUpgraded = db
+    .prepare("SELECT value FROM settings WHERE key = 'manager_tools_upgraded_v1'")
+    .get() as { value: string } | undefined;
+  if (managerUpgraded?.value !== "1") {
+    const existing = getAgent(db, MANAGER_AGENT_ID);
+    if (existing) {
+      const mergedTools = Array.from(
+        new Set<ToolName>([...existing.tools, "open_new_chat", "update_agent_instructions"]),
+      );
+      db.prepare(`UPDATE agents SET tools_json = ? WHERE id = ?`).run(
+        JSON.stringify(mergedTools),
+        MANAGER_AGENT_ID,
+      );
+    }
+    db.prepare(
+      `INSERT INTO settings (key, value) VALUES ('manager_tools_upgraded_v1', '1')
        ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now')`,
     ).run();
   }

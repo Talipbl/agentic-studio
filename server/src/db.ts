@@ -317,6 +317,79 @@ CREATE TABLE IF NOT EXISTS command_audit_logs (
   output_preview TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS studio_sessions (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  subtitle TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'idle',
+  updated_label TEXT NOT NULL DEFAULT '',
+  project_id TEXT,
+  workspace_dir TEXT,
+  preset_id TEXT NOT NULL DEFAULT 'builtin-preset-auto',
+  orchestrator_model_key TEXT NOT NULL DEFAULT 'auto',
+  selected_node_id TEXT,
+  open_tabs_json TEXT NOT NULL DEFAULT '[]',
+  plan_json TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS studio_agent_instances (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  parent_instance_id TEXT,
+  step_index INTEGER,
+  agent_id TEXT,
+  name TEXT NOT NULL,
+  role TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  target_type TEXT,
+  target_id TEXT,
+  provider_id TEXT,
+  external_session_id TEXT,
+  turn_count INTEGER NOT NULL DEFAULT 1,
+  color TEXT NOT NULL DEFAULT '#6366f1',
+  x REAL NOT NULL DEFAULT 0,
+  y REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'idle',
+  duration TEXT NOT NULL DEFAULT '—',
+  system_prompt TEXT NOT NULL DEFAULT '',
+  messages_json TEXT NOT NULL DEFAULT '[]',
+  steps_json TEXT NOT NULL DEFAULT '[]',
+  json_output TEXT NOT NULL DEFAULT '{}',
+  evaluation_json TEXT,
+  last_activity_at TEXT NOT NULL DEFAULT (datetime('now')),
+  FOREIGN KEY (session_id) REFERENCES studio_sessions(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS studio_agent_instances_session ON studio_agent_instances(session_id, sort_order);
+
+CREATE TABLE IF NOT EXISTS studio_agent_edges (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  from_node_id TEXT NOT NULL,
+  to_node_id TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  FOREIGN KEY (session_id) REFERENCES studio_sessions(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS studio_agent_edges_session ON studio_agent_edges(session_id, sort_order);
+
+CREATE TABLE IF NOT EXISTS studio_session_messages (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  sender TEXT NOT NULL,
+  role TEXT NOT NULL,
+  time_label TEXT NOT NULL DEFAULT '',
+  text TEXT NOT NULL,
+  sources_json TEXT,
+  FOREIGN KEY (session_id) REFERENCES studio_sessions(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS studio_session_messages_session ON studio_session_messages(session_id, sort_order);
 `;
 
 export function resolveDatabasePath(): string {
@@ -382,6 +455,13 @@ function migrateDropProviderForeignKeys(db: AppDatabase): void {
   }
 }
 
+function migrateStudioSessionWorkspaceDir(db: AppDatabase): void {
+  const cols = db.prepare("PRAGMA table_info(studio_sessions)").all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === "workspace_dir")) {
+    db.exec("ALTER TABLE studio_sessions ADD COLUMN workspace_dir TEXT;");
+  }
+}
+
 export function openDatabase(dbPath = resolveDatabasePath()): AppDatabase {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
@@ -390,10 +470,11 @@ export function openDatabase(dbPath = resolveDatabasePath()): AppDatabase {
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec(SCHEMA);
   migrateDropProviderForeignKeys(db);
+  migrateStudioSessionWorkspaceDir(db);
   db.prepare(
     `INSERT INTO settings (key, value) VALUES (?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
-  ).run("schema_version", "9");
+  ).run("schema_version", "10");
   return db;
 }
 

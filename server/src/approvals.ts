@@ -33,6 +33,19 @@ export function describeApproval(toolName: ToolName, args: Record<string, unknow
     const command = typeof args.command === "string" ? args.command : "(boş komut)";
     return `Terminal komutu: ${command}`;
   }
+  if (toolName === "open_new_chat") {
+    const title = typeof args.title === "string" && args.title.trim() ? args.title.trim() : "Yeni sohbet";
+    return `Yeni sohbet penceresi aç: "${title}"`;
+  }
+  if (toolName === "update_agent_instructions") {
+    const target =
+      typeof args.agentName === "string" && args.agentName.trim()
+        ? args.agentName.trim()
+        : typeof args.agentId === "string" && args.agentId.trim()
+          ? args.agentId.trim()
+          : "(bilinmeyen ajan)";
+    return `Ajan talimatını düzenle: ${target}`;
+  }
   return `Araç çalıştır: ${toolName}`;
 }
 

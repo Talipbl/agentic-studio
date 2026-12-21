@@ -1,3 +1,5 @@
+import { mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
@@ -140,15 +142,32 @@ import {
 } from "./capabilities.ts";
 import {
   buildInventory,
-  cancelOrchestrationRun,
   cancelOrchestrationStep,
-  executeOrchestration,
   executeSingleNode,
+  getActiveRunTelemetry,
   planIntervention,
   planOrchestration,
+  sendMessageToActiveRun,
+  type ExistingGridAgent,
   type OrchestratorPlan,
   type PriorStepContext,
 } from "./orchestrator.ts";
+import {
+  cancelDetachedRun,
+  getDetachedRunRecord,
+  getLatestSessionRunRecord,
+  startDetachedOrchestration,
+  subscribeToDetachedRun,
+  toRunSummary,
+  type DetachedRunRecord,
+} from "./run-bus.ts";
+import {
+  deleteStudioSession,
+  getStudioSession,
+  listStudioSessions,
+  upsertStudioSessionSnapshot,
+  type StudioSessionSnapshot,
+} from "./studio-sessions.ts";
 import { getOrchestratorSettings, setOrchestratorSettings } from "./settings.ts";
 import { pickWorkspaceFolder } from "./folder-picker.ts";
 import {
@@ -162,17 +181,55 @@ import {
   searchMemory,
   searchRagIndex,
 } from "./rag.ts";
-import { ensureRagSidecar, getRagSidecarHealth, stopRagSidecar } from "./rag-sidecar.ts";
+import {
+  RAG_SIDECAR_URL,
+  ensureRagSidecar,
+  getRagSidecarHealth,
+  stopRagSidecar,
+} from "./rag-sidecar.ts";
 
 const host = process.env.MAR_HOST ?? "127.0.0.1";
 const port = Number(process.env.MAR_PORT ?? "47821");
 const dbPath = resolveDatabasePath();
+// Kullanıcı klasör seçmediyse ajanlar hiçbir zaman uygulamanın kendi repo köküne (process.cwd()) düşmesin
+const scratchWorkspaceDir = join(dirname(dbPath), "scratch-workspace");
+function resolveSafeFallbackWorkspaceDir(): string {
+  mkdirSync(scratchWorkspaceDir, { recursive: true });
+  return scratchWorkspaceDir;
+}
 const db = openDatabase(dbPath);
 seedDefaultAgents(db);
 seedDefaultWorkflows(db);
 seedDefaultPresets(db);
 
 const app = new Hono();
+
+function startSseKeepalive(
+  stream: { write: (input: string) => Promise<unknown> },
+  signal: AbortSignal,
+  intervalMs = 15_000,
+): () => void {
+  const timer = setInterval(() => {
+    if (signal.aborted) {
+      clearInterval(timer);
+      return;
+    }
+    void stream.write(": keepalive\n\n").catch(() => {
+      clearInterval(timer);
+    });
+  }, intervalMs);
+  const onAbort = () => clearInterval(timer);
+  signal.addEventListener("abort", onAbort, { once: true });
+  return () => {
+    clearInterval(timer);
+    signal.removeEventListener("abort", onAbort);
+  };
+}
+
+const extraOrigins = (process.env.MAR_CORS_ORIGINS ?? "")
+  .split(",")
+  .map((item) => item.trim())
+  .filter(Boolean);
 
 app.use(
   "*",
@@ -183,6 +240,7 @@ app.use(
       "https://tauri.localhost",
       "http://tauri.localhost",
       "tauri://localhost",
+      ...extraOrigins,
     ],
   }),
 );
@@ -301,7 +359,7 @@ app.delete("/agents/:id", (c) => {
 });
 
 app.get("/tools", (c) => {
-  return c.json({ tools: AVAILABLE_TOOLS, defaultWorkspaceDir: process.cwd() });
+  return c.json({ tools: AVAILABLE_TOOLS, defaultWorkspaceDir: "" });
 });
 
 app.post("/workspace/pick", async (c) => {
@@ -744,7 +802,7 @@ app.post("/export/chat/:id", async (c) => {
   const workspaceDir =
     typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
       ? body.workspaceDir.trim()
-      : process.cwd();
+      : resolveSafeFallbackWorkspaceDir();
   const { title, markdown } = buildChatMarkdown(db, c.req.param("id"));
   const written = await writeMarkdownFile(workspaceDir, "sohbet", title, markdown);
   return c.json(written);
@@ -755,7 +813,7 @@ app.post("/export/workflow/:id", async (c) => {
   const workspaceDir =
     typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
       ? body.workspaceDir.trim()
-      : process.cwd();
+      : resolveSafeFallbackWorkspaceDir();
   const { title, markdown } = buildWorkflowMarkdown(db, c.req.param("id"));
   const written = await writeMarkdownFile(workspaceDir, "akis", title, markdown);
   return c.json(written);
@@ -766,7 +824,7 @@ app.post("/export/workflow-run/:id", async (c) => {
   const workspaceDir =
     typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
       ? body.workspaceDir.trim()
-      : process.cwd();
+      : resolveSafeFallbackWorkspaceDir();
   const { title, markdown } = buildWorkflowRunMarkdown(db, c.req.param("id"));
   const written = await writeMarkdownFile(workspaceDir, "akis-calistirma", title, markdown);
   return c.json(written);
@@ -785,7 +843,7 @@ app.post("/export/studio-task", async (c) => {
   const workspaceDir =
     typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
       ? body.workspaceDir.trim()
-      : process.cwd();
+      : resolveSafeFallbackWorkspaceDir();
   const messages = Array.isArray(body?.messages) ? body.messages : [];
   const nodes = Array.isArray(body?.nodes) ? body.nodes : [];
   const markdown = buildStudioTaskMarkdown({ title, messages, nodes });
@@ -835,7 +893,7 @@ app.post("/cli-tools/compare", async (c) => {
   const workspaceDir =
     typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
       ? body.workspaceDir.trim()
-      : process.cwd();
+      : resolveSafeFallbackWorkspaceDir();
 
   return streamSSE(c, async (stream) => {
     const send = (payload: Record<string, unknown>) =>
@@ -903,7 +961,7 @@ app.post("/cli-tools/:id/run", async (c) => {
   const workspaceDir =
     typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
       ? body.workspaceDir.trim()
-      : process.cwd();
+      : resolveSafeFallbackWorkspaceDir();
 
   return streamSSE(c, async (stream) => {
     const send = (payload: Record<string, unknown>) =>
@@ -982,7 +1040,7 @@ app.post("/workflows/:id/run", async (c) => {
   const workspaceDir =
     typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
       ? body.workspaceDir.trim()
-      : process.cwd();
+      : resolveSafeFallbackWorkspaceDir();
 
   const fallbackProviderId =
     typeof body?.fallbackProviderId === "string" && body.fallbackProviderId.trim()
@@ -1171,7 +1229,7 @@ app.post("/orchestrator/plan", async (c) => {
   const workspaceDir =
     typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
       ? body.workspaceDir.trim()
-      : process.cwd();
+      : resolveSafeFallbackWorkspaceDir();
   const presetId =
     typeof body?.presetId === "string" && body.presetId.trim() ? body.presetId.trim() : null;
   const projectId =
@@ -1198,9 +1256,164 @@ app.post("/orchestrator/plan", async (c) => {
   }
 });
 
+function parseExistingAgents(raw: unknown): ExistingGridAgent[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .map((item) => {
+      const targetType: CapabilityTargetType | null =
+        item.targetType === "cli" || item.targetType === "agent" || item.targetType === "model"
+          ? item.targetType
+          : null;
+      const history = Array.isArray(item.conversationHistory)
+        ? item.conversationHistory
+            .filter((h): h is Record<string, unknown> => Boolean(h && typeof h === "object"))
+            .map((h) => ({
+              role: (h.role === "assistant" ? "assistant" : "user") as "user" | "assistant",
+              content: typeof h.content === "string" ? h.content : "",
+            }))
+            .filter((h) => h.content.trim().length > 0)
+        : undefined;
+      return {
+        id: typeof item.id === "string" ? item.id.trim() : "",
+        name: typeof item.name === "string" ? item.name.trim() : "Ajan",
+        role: typeof item.role === "string" ? item.role.trim() : "Uzman Ajan",
+        targetType,
+        targetId: typeof item.targetId === "string" && item.targetId.trim() ? item.targetId.trim() : null,
+        providerId:
+          typeof item.providerId === "string" && item.providerId.trim() ? item.providerId.trim() : null,
+        model: typeof item.model === "string" && item.model.trim() ? item.model.trim() : null,
+        targetLabel:
+          typeof item.targetLabel === "string" && item.targetLabel.trim() ? item.targetLabel.trim() : null,
+        status: typeof item.status === "string" ? item.status : "idle",
+        externalSessionId:
+          typeof item.externalSessionId === "string" && item.externalSessionId.trim()
+            ? item.externalSessionId.trim()
+            : null,
+        lastOutput: typeof item.lastOutput === "string" ? item.lastOutput : "",
+        conversationHistory: history,
+      };
+    })
+    .filter((item) => Boolean(item.id));
+}
+
+app.get("/studio/sessions", (c) => {
+  return c.json({ sessions: listStudioSessions(db) });
+});
+
+app.get("/studio/sessions/:id", (c) => {
+  const session = getStudioSession(db, c.req.param("id"));
+  if (!session) {
+    return notFound(c, "Stüdyo oturumu bulunamadı.");
+  }
+  return c.json({ session });
+});
+
+app.put("/studio/sessions/:id", async (c) => {
+  const id = c.req.param("id").trim();
+  if (!id) {
+    throw new HttpError(400, "Geçersiz oturum kimliği.");
+  }
+  const body = await c.req.json<Partial<StudioSessionSnapshot>>().catch(() => null);
+  if (!body || typeof body !== "object") {
+    throw new HttpError(400, "Geçersiz oturum verisi.");
+  }
+  upsertStudioSessionSnapshot(db, {
+    id,
+    title: typeof body.title === "string" ? body.title : "Görev Oturumu",
+    subtitle: typeof body.subtitle === "string" ? body.subtitle : "",
+    status: typeof body.status === "string" ? body.status : "idle",
+    updatedAt: typeof body.updatedAt === "string" ? body.updatedAt : "",
+    projectId: body.projectId ?? null,
+    presetId: typeof body.presetId === "string" ? body.presetId : "builtin-preset-auto",
+    orchestratorModelKey:
+      typeof body.orchestratorModelKey === "string" ? body.orchestratorModelKey : "auto",
+    plan: body.plan ?? null,
+    selectedNodeId: body.selectedNodeId ?? null,
+    openTabs: Array.isArray(body.openTabs) ? body.openTabs : [],
+    chatMessages: Array.isArray(body.chatMessages) ? body.chatMessages : [],
+    nodes: Array.isArray(body.nodes) ? body.nodes : [],
+    edges: Array.isArray(body.edges) ? body.edges : [],
+  });
+  return c.json({ ok: true });
+});
+
+app.delete("/studio/sessions/:id", (c) => {
+  const ok = deleteStudioSession(db, c.req.param("id"));
+  return c.json({ ok });
+});
+
+function streamDetachedRunOverSSE(c: Context, rec: DetachedRunRecord, afterSeq = 0) {
+  return streamSSE(c, async (stream) => {
+    const stopKeepalive = startSseKeepalive(stream, c.req.raw.signal);
+    let writeChain = Promise.resolve();
+    let closed = c.req.raw.signal.aborted;
+
+    const { unsubscribe, done } = subscribeToDetachedRun(rec, afterSeq, (entry) => {
+      if (closed) return;
+      const payload = JSON.stringify({
+        ...(entry.event as unknown as Record<string, unknown>),
+        _seq: entry.seq,
+      });
+      writeChain = writeChain
+        .then(() => {
+          if (closed) return;
+          return stream.writeSSE({ data: payload });
+        })
+        .catch(() => {
+          closed = true;
+          unsubscribe();
+        });
+    });
+
+    const onDisconnect = () => {
+      closed = true;
+      // İstemci bağlantısı kopsa (sayfa yenilense) bile arka plan çalışması İPTAL EDİLMEZ;
+      // yalnızca bu SSE dinleyicisi ayrılır.
+      unsubscribe();
+    };
+    if (c.req.raw.signal.aborted) {
+      onDisconnect();
+    } else {
+      c.req.raw.signal.addEventListener("abort", onDisconnect, { once: true });
+    }
+
+    try {
+      await done;
+      await writeChain;
+    } finally {
+      c.req.raw.signal.removeEventListener("abort", onDisconnect);
+      unsubscribe();
+      stopKeepalive();
+    }
+  });
+}
+
+app.get("/studio/sessions/:id/active-run", (c) => {
+  const sessionId = c.req.param("id");
+  const rec = getLatestSessionRunRecord(sessionId);
+  return c.json({ run: rec ? toRunSummary(rec) : null });
+});
+
+app.get("/studio/sessions/:id/stream", (c) => {
+  const sessionId = c.req.param("id");
+  const requestedRunId = c.req.query("runId")?.trim() || null;
+  const rawAfter = Number(c.req.query("afterSeq") ?? "0");
+  const afterSeq = Number.isFinite(rawAfter) && rawAfter >= 0 ? Math.floor(rawAfter) : 0;
+
+  const rec = requestedRunId
+    ? getDetachedRunRecord(requestedRunId)
+    : getLatestSessionRunRecord(sessionId);
+  if (!rec) {
+    return notFound(c, "Bu oturum için aktif veya yakın zamanda tamamlanmış bir akış bulunamadı.");
+  }
+  return streamDetachedRunOverSSE(c, rec, afterSeq);
+});
+
 app.post("/orchestrator/execute", async (c) => {
   const body = await c.req
     .json<{
+      studioSessionId?: unknown;
       task?: unknown;
       workspaceDir?: unknown;
       presetId?: unknown;
@@ -1208,82 +1421,79 @@ app.post("/orchestrator/execute", async (c) => {
       managerMode?: unknown;
       managerProviderId?: unknown;
       managerModel?: unknown;
+      existingAgents?: unknown;
       plan?: OrchestratorPlan;
     }>()
     .catch(() => null);
 
+  const studioSessionId =
+    typeof body?.studioSessionId === "string" && body.studioSessionId.trim()
+      ? body.studioSessionId.trim()
+      : null;
   const workspaceDir =
     typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
       ? body.workspaceDir.trim()
-      : process.cwd();
+      : resolveSafeFallbackWorkspaceDir();
   const projectId =
     typeof body?.projectId === "string" && body.projectId.trim() ? body.projectId.trim() : null;
+  const existingAgents = parseExistingAgents(body?.existingAgents);
 
-  let plan = body?.plan ?? null;
-  if (!plan) {
-    const task = typeof body?.task === "string" ? body.task.trim() : "";
-    if (!task) {
-      throw new HttpError(400, "Görev metni veya yürütülecek plan gereklidir.");
-    }
-    const presetId =
-      typeof body?.presetId === "string" && body.presetId.trim() ? body.presetId.trim() : null;
-    try {
-      plan = (
-        await planOrchestration(db, {
-          task,
-          workspaceDir,
-          presetId,
-          projectId,
-          ...readManagerFields(body),
-          ...readRagFields(body),
-        })
-      ).plan;
-    } catch (error) {
-      throw new HttpError(
-        400,
-        error instanceof Error ? error.message : "Yönetici planı oluşturulamadı.",
-      );
-    }
+  const plan = body?.plan ?? null;
+  const task = typeof body?.task === "string" ? body.task.trim() : "";
+  if (!plan && !task) {
+    throw new HttpError(400, "Görev metni veya yürütülecek plan gereklidir.");
   }
+  const presetId =
+    typeof body?.presetId === "string" && body.presetId.trim() ? body.presetId.trim() : null;
+  const managerFields = readManagerFields(body);
+  const ragFields = readRagFields(body);
 
-  return streamSSE(c, async (stream) => {
-    const send = (payload: Record<string, unknown>) =>
-      stream.writeSSE({ data: JSON.stringify(payload) });
-
-    let activeRunId: string | null = null;
-    await executeOrchestration(
-      db,
-      { plan, workspaceDir, projectId, signal: c.req.raw.signal, ...readRagFields(body) },
-      async (event) => {
-        if (event.type === "run_started") {
-          activeRunId = event.runId;
-        } else if (event.type === "orchestration_done") {
-          createNotification(db, {
-            kind: event.status === "failed" ? "error" : "task_done",
-            title:
-              event.status === "completed"
-                ? `Görev bitti: ${plan.task.slice(0, 72)}`
-                : `Görev sonlandı (${event.status}): ${plan.task.slice(0, 60)}`,
-            body: event.finalOutput ? event.finalOutput.slice(0, 140) : `Durum: ${event.status}`,
-            sourceType: "orchestrator",
-            sourceId: activeRunId,
+  // Planlamayı SSE akışı açıldıktan sonra arka planda çalıştır; istemci 0. ms'de canlı durum alır
+  const rec = startDetachedOrchestration(db, {
+    studioSessionId,
+    task: plan?.task ?? task,
+    plan,
+    planFactory: plan
+      ? undefined
+      : async () => {
+          const planned = await planOrchestration(db, {
+            task,
+            workspaceDir,
+            presetId,
+            projectId,
+            existingAgents,
+            ...managerFields,
+            ...ragFields,
           });
-        }
-        await send(event as unknown as Record<string, unknown>);
-      },
-    );
+          return { plan: planned.plan };
+        },
+    planningPhase: "planning",
+    planningMessage:
+      existingAgents.length > 0
+        ? `Yönetici Ajan isteği analiz ediyor (${existingAgents.length} mevcut ajan değerlendiriliyor)...`
+        : "Yönetici Ajan görevi analiz ediyor ve çalışma planını oluşturuyor...",
+    workspaceDir,
+    projectId,
+    existingAgents,
+    ...ragFields,
+    notifyOnDone: true,
   });
+
+  return streamDetachedRunOverSSE(c, rec, 0);
 });
 
 app.post("/orchestrator/run-node", async (c) => {
   const body = await c.req
     .json<{
+      nodeId?: unknown;
       nodeName?: unknown;
       role?: unknown;
       systemPrompt?: unknown;
       agentId?: unknown;
       providerId?: unknown;
       model?: unknown;
+      externalSessionId?: unknown;
+      conversationHistory?: unknown;
       prompt?: unknown;
       upstreamOutputs?: unknown;
       workspaceDir?: unknown;
@@ -1296,6 +1506,7 @@ app.post("/orchestrator/run-node", async (c) => {
     throw new HttpError(400, "Tekil ajan çalıştırma talimatı boş olamaz.");
   }
 
+  const nodeId = typeof body?.nodeId === "string" && body.nodeId.trim() ? body.nodeId.trim() : null;
   const nodeName =
     typeof body?.nodeName === "string" && body.nodeName.trim() ? body.nodeName.trim() : "Ajan";
   const role =
@@ -1306,10 +1517,23 @@ app.post("/orchestrator/run-node", async (c) => {
   const providerId =
     typeof body?.providerId === "string" && body.providerId.trim() ? body.providerId.trim() : null;
   const model = typeof body?.model === "string" && body.model.trim() ? body.model.trim() : null;
+  const externalSessionId =
+    typeof body?.externalSessionId === "string" && body.externalSessionId.trim()
+      ? body.externalSessionId.trim()
+      : null;
+  const conversationHistory = Array.isArray(body?.conversationHistory)
+    ? body.conversationHistory
+        .filter((h): h is Record<string, unknown> => Boolean(h && typeof h === "object"))
+        .map((h) => ({
+          role: (h.role === "assistant" ? "assistant" : "user") as "user" | "assistant",
+          content: typeof h.content === "string" ? h.content : "",
+        }))
+        .filter((h) => h.content.trim().length > 0)
+    : undefined;
   const workspaceDir =
     typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
       ? body.workspaceDir.trim()
-      : process.cwd();
+      : resolveSafeFallbackWorkspaceDir();
   const projectId =
     typeof body?.projectId === "string" && body.projectId.trim() ? body.projectId.trim() : null;
 
@@ -1326,32 +1550,40 @@ app.post("/orchestrator/run-node", async (c) => {
   return streamSSE(c, async (stream) => {
     const send = (payload: Record<string, unknown>) =>
       stream.writeSSE({ data: JSON.stringify(payload) });
+    const stopKeepalive = startSseKeepalive(stream, c.req.raw.signal);
 
-    await executeSingleNode(
-      db,
-      {
-        nodeName,
-        role,
-        systemPrompt,
-        agentId,
-        providerId,
-        model,
-        prompt,
-        upstreamOutputs,
-        workspaceDir,
-        projectId,
-        signal: c.req.raw.signal,
-        ...readRagFields(body),
-      },
-    async (ev) => {
-      await send(ev as unknown as Record<string, unknown>);
-      },
-    );
+    try {
+      await executeSingleNode(
+        db,
+        {
+          nodeId,
+          nodeName,
+          role,
+          systemPrompt,
+          agentId,
+          providerId,
+          model,
+          externalSessionId,
+          conversationHistory,
+          prompt,
+          upstreamOutputs,
+          workspaceDir,
+          projectId,
+          signal: c.req.raw.signal,
+          ...readRagFields(body),
+        },
+        async (ev) => {
+          await send(ev as unknown as Record<string, unknown>);
+        },
+      );
+    } finally {
+      stopKeepalive();
+    }
   });
 });
 
 app.post("/orchestrator/runs/:runId/cancel", (c) => {
-  const cancelled = cancelOrchestrationRun(c.req.param("runId"));
+  const cancelled = cancelDetachedRun(c.req.param("runId"));
   return c.json({ ok: cancelled });
 });
 
@@ -1364,12 +1596,35 @@ app.post("/orchestrator/runs/:runId/steps/:stepIndex/cancel", (c) => {
   return c.json({ ok: cancelled });
 });
 
+app.get("/orchestrator/runs/:runId/status", (c) => {
+  const telemetry = getActiveRunTelemetry(c.req.param("runId"));
+  if (!telemetry) {
+    return notFound(c, "Aktif çalışma bulunamadı.");
+  }
+  return c.json({ steps: telemetry });
+});
+
+app.post("/orchestrator/runs/:runId/message", async (c) => {
+  const body = await c.req.json<{ message?: unknown }>().catch(() => null);
+  const message = typeof body?.message === "string" ? body.message.trim() : "";
+  if (!message) {
+    throw new HttpError(400, "Canlı mesaj boş olamaz.");
+  }
+  const result = await sendMessageToActiveRun(c.req.param("runId"), message);
+  if (!result) {
+    return notFound(c, "Aktif çalışma bulunamadı veya tamamlandı.");
+  }
+  return c.json(result);
+});
+
 app.post("/orchestrator/intervene", async (c) => {
   const body = await c.req
     .json<{
+      studioSessionId?: unknown;
       originalTask?: unknown;
       intervention?: unknown;
       priorSteps?: unknown;
+      existingAgents?: unknown;
       workspaceDir?: unknown;
       presetId?: unknown;
       projectId?: unknown;
@@ -1379,6 +1634,10 @@ app.post("/orchestrator/intervene", async (c) => {
     }>()
     .catch(() => null);
 
+  const studioSessionId =
+    typeof body?.studioSessionId === "string" && body.studioSessionId.trim()
+      ? body.studioSessionId.trim()
+      : null;
   const originalTask = typeof body?.originalTask === "string" ? body.originalTask.trim() : "";
   const intervention = typeof body?.intervention === "string" ? body.intervention.trim() : "";
   if (!intervention) {
@@ -1388,11 +1647,12 @@ app.post("/orchestrator/intervene", async (c) => {
   const workspaceDir =
     typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
       ? body.workspaceDir.trim()
-      : process.cwd();
+      : resolveSafeFallbackWorkspaceDir();
   const presetId =
     typeof body?.presetId === "string" && body.presetId.trim() ? body.presetId.trim() : null;
   const projectId =
     typeof body?.projectId === "string" && body.projectId.trim() ? body.projectId.trim() : null;
+  const existingAgents = parseExistingAgents(body?.existingAgents);
 
   const priorSteps: PriorStepContext[] = Array.isArray(body?.priorSteps)
     ? body.priorSteps
@@ -1407,45 +1667,37 @@ app.post("/orchestrator/intervene", async (c) => {
         }))
     : [];
 
-  let planned;
-  try {
-    planned = await planIntervention(db, {
-      originalTask: originalTask || intervention,
-      intervention,
-      priorSteps,
-      workspaceDir,
-      presetId,
-      projectId,
-      ...readManagerFields(body),
-      ...readRagFields(body),
-    });
-  } catch (error) {
-    throw new HttpError(
-      400,
-      error instanceof Error ? error.message : "Müdahale planı oluşturulamadı.",
-    );
-  }
+  const managerFields = readManagerFields(body);
+  const ragFields = readRagFields(body);
 
-  return streamSSE(c, async (stream) => {
-    const send = (payload: Record<string, unknown>) =>
-      stream.writeSSE({ data: JSON.stringify(payload) });
-
-    await executeOrchestration(
-      db,
-      {
-        plan: planned.plan,
-        workspaceDir,
-        projectId,
-        signal: c.req.raw.signal,
+  const rec = startDetachedOrchestration(db, {
+    studioSessionId,
+    task: originalTask || intervention,
+    planFactory: async () => {
+      const planned = await planIntervention(db, {
+        originalTask: originalTask || intervention,
+        intervention,
         priorSteps,
-        interventionNote: planned.evaluationNote,
-        ...readRagFields(body),
-      },
-      async (event) => {
-        await send(event as unknown as Record<string, unknown>);
-      },
-    );
+        existingAgents,
+        workspaceDir,
+        presetId,
+        projectId,
+        ...managerFields,
+        ...ragFields,
+      });
+      return { plan: planned.plan, interventionNote: planned.evaluationNote };
+    },
+    planningPhase: "intervening",
+    planningMessage: "Yönetici Ajan müdahalenizi değerlendiriyor ve planı güncelliyor...",
+    workspaceDir,
+    projectId,
+    priorSteps,
+    existingAgents,
+    ...ragFields,
+    notifyOnDone: true,
   });
+
+  return streamDetachedRunOverSSE(c, rec, 0);
 });
 
 app.get("/chats", (c) => {
@@ -1490,7 +1742,7 @@ app.post("/chats/:id/messages", async (c) => {
   const workspaceDir =
     typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
       ? body.workspaceDir.trim()
-      : process.cwd();
+      : resolveSafeFallbackWorkspaceDir();
 
   if (!content) {
     throw new HttpError(400, "Mesaj boş olamaz.");
@@ -1548,6 +1800,7 @@ app.post("/chats/:id/messages", async (c) => {
     return streamSSE(c, async (stream) => {
       const send = (payload: Record<string, unknown>) =>
         stream.writeSSE({ data: JSON.stringify(payload) });
+      const stopKeepalive = startSseKeepalive(stream, c.req.raw.signal);
 
       let answer = "";
       try {
@@ -1602,6 +1855,8 @@ app.post("/chats/:id/messages", async (c) => {
         }
         const message = error instanceof Error ? error.message : "Bilinmeyen hata.";
         await send({ type: "error", message });
+      } finally {
+        stopKeepalive();
       }
     });
   }
@@ -1799,7 +2054,7 @@ const server = serve(
   (info) => {
     console.log(`Arka uç hazır: http://${info.address}:${info.port}`);
     void ensureRagSidecar().then((ok) => {
-      console.log(ok ? "Python RAG yan servisi hazır: http://127.0.0.1:47822" : "Python RAG yok; Node SQLite FTS kullanılacak.");
+      console.log(ok ? `Python RAG yan servisi hazır: ${RAG_SIDECAR_URL}` : "Python RAG yok; Node SQLite FTS kullanılacak.");
     });
     checkDueRecurringTasks(db);
     recurringTimer = setInterval(() => {
@@ -1811,6 +2066,16 @@ const server = serve(
     }, 60_000);
   },
 );
+
+if ("requestTimeout" in server) {
+  server.requestTimeout = 0;
+}
+if ("setTimeout" in server && typeof server.setTimeout === "function") {
+  server.setTimeout(0);
+}
+if ("keepAliveTimeout" in server) {
+  server.keepAliveTimeout = 65_000;
+}
 
 function shutdown() {
   if (recurringTimer) {

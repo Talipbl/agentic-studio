@@ -31,10 +31,14 @@ export type CliRunInput = {
   timeoutMs?: number;
   model?: string | null;
   mode?: CliRunMode;
+  sessionId?: string | null;
 };
 
 export type CliRunEvent =
+  | { type: "session"; sessionId: string }
   | { type: "delta"; text: string }
+  | { type: "activity"; text: string }
+  | { type: "raw"; stream: "stdout" | "stderr"; text: string }
   | { type: "stderr"; text: string }
   | { type: "done"; exitCode: number; output: string }
   | { type: "error"; message: string };

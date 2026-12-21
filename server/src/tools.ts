@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve, sep } from "node:path";
-import type { ToolName } from "./agents.ts";
+import { listAgents, updateAgent, type ToolName } from "./agents.ts";
+import { createChat } from "./chat.ts";
 import {
   completeTodoByIdOrTitle,
   createNote,
@@ -38,7 +39,12 @@ const TERMINAL_TIMEOUT_MS = 15_000;
 const MAX_TERMINAL_OUTPUT = 16_384;
 
 export function isRiskyTool(name: ToolName): boolean {
-  return name === "write_file" || name === "run_terminal";
+  return (
+    name === "write_file" ||
+    name === "run_terminal" ||
+    name === "open_new_chat" ||
+    name === "update_agent_instructions"
+  );
 }
 
 const TOOL_DEFINITIONS: Record<ToolName, ToolDefinition> = {
@@ -236,6 +242,41 @@ const TOOL_DEFINITIONS: Record<ToolName, ToolDefinition> = {
           limit: { type: "number", description: "En fazla kayıt sayısı (varsayılan 6)." },
         },
         required: ["query"],
+      },
+    },
+  },
+  open_new_chat: {
+    type: "function",
+    function: {
+      name: "open_new_chat",
+      description: "Yeni bir sohbet penceresi/oturumu açar (kullanıcı onayı gerektirir).",
+      parameters: {
+        type: "object",
+        properties: {
+          title: { type: "string", description: "Yeni sohbet penceresinin başlığı." },
+          initialMessage: {
+            type: "string",
+            description: "İsteğe bağlı ilk görev veya başlangıç mesajı.",
+          },
+          reason: { type: "string", description: "Yeni sohbet açma gerekçesi." },
+        },
+      },
+    },
+  },
+  update_agent_instructions: {
+    type: "function",
+    function: {
+      name: "update_agent_instructions",
+      description:
+        "Başka bir ajanın sistem talimatını (systemPrompt) günceller (kullanıcı onayı gerektirir).",
+      parameters: {
+        type: "object",
+        properties: {
+          agentId: { type: "string", description: "Hedef ajanın kimliği veya adı." },
+          systemPrompt: { type: "string", description: "Ajan için yeni sistem talimatı." },
+          reason: { type: "string", description: "Talimat değişikliğinin gerekçesi." },
+        },
+        required: ["agentId", "systemPrompt"],
       },
     },
   },
@@ -651,6 +692,55 @@ export async function executeTool(
       case "read_calendar":
       case "recall_memory":
         return runAssistantTool(name, args, db);
+      case "open_new_chat": {
+        if (!db) {
+          return { ok: false, output: "Yeni sohbet açmak için veritabanı bağlantısı gerekli." };
+        }
+        const title =
+          typeof args.title === "string" && args.title.trim() ? args.title.trim() : "Yeni sohbet";
+        const chat = createChat(db, title);
+        return {
+          ok: true,
+          output: `Yeni sohbet penceresi oluşturuldu: "${chat.title}" (id: ${chat.id})`,
+        };
+      }
+      case "update_agent_instructions": {
+        if (!db) {
+          return { ok: false, output: "Ajan talimatı düzenlemek için veritabanı bağlantısı gerekli." };
+        }
+        const rawTarget = typeof args.agentId === "string" ? args.agentId.trim() : "";
+        const nextPrompt =
+          typeof args.systemPrompt === "string"
+            ? args.systemPrompt.trim()
+            : typeof args.newSystemPrompt === "string"
+              ? args.newSystemPrompt.trim()
+              : "";
+        if (!rawTarget || !nextPrompt) {
+          return { ok: false, output: "agentId ve systemPrompt parametreleri gereklidir." };
+        }
+        const all = listAgents(db);
+        const target =
+          all.find((a) => a.id === rawTarget) ??
+          all.find((a) => a.name.toLowerCase() === rawTarget.toLowerCase());
+        if (!target) {
+          return { ok: false, output: `Hedef ajan bulunamadı: ${rawTarget}` };
+        }
+        const updated = updateAgent(db, target.id, {
+          name: target.name,
+          role: target.role,
+          systemPrompt: nextPrompt,
+          providerId: target.providerId,
+          model: target.model,
+          tools: target.tools,
+        });
+        if (!updated) {
+          return { ok: false, output: "Ajan talimatı güncellenemedi." };
+        }
+        return {
+          ok: true,
+          output: `"${updated.name}" ajanının talimatı güncellendi.`,
+        };
+      }
       default:
         return { ok: false, output: `Bilinmeyen araç: ${String(name)}` };
     }

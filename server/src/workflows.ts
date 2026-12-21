@@ -204,6 +204,14 @@ export function describeStepTarget(db: AppDatabase, step: WorkflowStep): string 
 
 export type FallbackModel = { providerId: string; model: string } | null;
 
+export type StepSessionOptions = {
+  sessionId?: string | null;
+  onSession?: (sessionId: string) => Promise<void> | void;
+  onActivity?: (text: string) => Promise<void> | void;
+  onRaw?: (stream: "stdout" | "stderr", text: string) => Promise<void> | void;
+  conversationHistory?: Array<{ role: "user" | "assistant"; content: string }>;
+};
+
 // Tek bir akış adımını hedef türüne göre (ajan / model / oturumlu araç) çalıştırır.
 export async function executeStepTarget(
   db: AppDatabase,
@@ -213,6 +221,7 @@ export async function executeStepTarget(
   signal: AbortSignal,
   fallbackModel: FallbackModel,
   onDelta: (text: string) => Promise<void> | void,
+  sessionOptions?: StepSessionOptions,
 ): Promise<string> {
   if (step.targetType === "cli") {
     const adapter = step.cliToolId ? getAdapter(step.cliToolId) : null;
@@ -220,10 +229,21 @@ export async function executeStepTarget(
       throw new Error(`Oturumlu araç bulunamadı: ${step.cliToolId ?? "?"}`);
     }
     let output = "";
-    for await (const event of adapter.run({ prompt, workspaceDir, signal })) {
-      if (event.type === "delta") {
+    for await (const event of adapter.run({
+      prompt,
+      workspaceDir,
+      signal,
+      sessionId: sessionOptions?.sessionId ?? null,
+    })) {
+      if (event.type === "session") {
+        await sessionOptions?.onSession?.(event.sessionId);
+      } else if (event.type === "delta") {
         output += event.text;
         await onDelta(event.text);
+      } else if (event.type === "activity") {
+        await sessionOptions?.onActivity?.(event.text);
+      } else if (event.type === "raw") {
+        await sessionOptions?.onRaw?.(event.stream, event.text);
       } else if (event.type === "error") {
         throw new Error(event.message);
       }
@@ -263,13 +283,18 @@ export async function executeStepTarget(
 
   const cliToolFromProvider = parseCliProviderId(providerId);
   if (cliToolFromProvider) {
-    const fullPrompt = systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt;
+    const fullPrompt =
+      !sessionOptions?.sessionId && systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt;
     const text = await runCliText(cliToolFromProvider, {
       prompt: fullPrompt,
       workspaceDir,
       model,
+      sessionId: sessionOptions?.sessionId ?? null,
       signal,
       onDelta,
+      onActivity: sessionOptions?.onActivity,
+      onRaw: sessionOptions?.onRaw,
+      onSession: sessionOptions?.onSession,
     });
     return text || "(Çıktı yok)";
   }
@@ -282,6 +307,13 @@ export async function executeStepTarget(
   const history: ChatTurn[] = [];
   if (systemPrompt) {
     history.push({ role: "system", content: systemPrompt });
+  }
+  if (sessionOptions?.conversationHistory && sessionOptions.conversationHistory.length > 0) {
+    for (const turn of sessionOptions.conversationHistory.slice(-16)) {
+      if (turn.content.trim()) {
+        history.push({ role: turn.role, content: turn.content });
+      }
+    }
   }
   history.push({ role: "user", content: prompt });
 
@@ -323,10 +355,12 @@ export async function executeStepTarget(
     });
 
     for (const tc of toolCalls) {
+      await sessionOptions?.onActivity?.(`tool:${tc.name}`);
       const allowed = safeTools.includes(tc.name as ToolName);
       const res = allowed
         ? await executeTool(tc.name as ToolName, tc.args, workspaceDir, db)
         : { ok: false, output: `Akış adımında "${tc.name}" aracı otomatik çalıştırılamaz.` };
+      await sessionOptions?.onActivity?.(`tool_done:${tc.name}`);
       history.push({
         role: "tool",
         tool_call_id: tc.id,

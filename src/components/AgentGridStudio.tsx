@@ -1,28 +1,35 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  attachStudioSessionStream,
   cancelOrchestrationRun,
   cancelOrchestrationStep,
   createProject,
   createProjectDecision,
   deleteProject,
   deleteProjectDecision,
+  deleteStudioSessionApi,
   executePlan,
   exportStudioTaskMarkdown,
   fetchCapabilities,
   fetchPresets,
   fetchProjectDecisions,
   fetchProjects,
+  fetchStudioSessionActiveRun,
+  fetchStudioSessions,
   interveneOrchestration,
   planTask,
   rateEvaluation,
+  respondToApproval,
   runSingleNode,
-  updateCapability,
+  saveStudioSession,
+  sendActiveRunMessage,
   updateProject,
   type Agent,
   type CapabilityProfile,
   type CliToolStatus,
+  type ExistingGridAgent,
+  type ManagerAction,
   type ModelChoice,
-  type OrchestrationEvent,
   type OrchestratorPlan,
   type OrchestratorPreset,
   type OrchestratorSettings,
@@ -31,6 +38,7 @@ import {
   type Project,
   type ProjectDecision,
   type RagSource,
+  type SequencedOrchestrationEvent,
   type StepTargetType,
   type TaskDomain,
   type TaskEvaluation,
@@ -38,6 +46,7 @@ import {
 import { WorkspacePicker } from "./WorkspacePicker";
 import { NotificationCenter } from "./NotificationCenter";
 import { QuickTaskModal } from "./QuickTaskModal";
+import { MemoryPanel } from "./MemoryPanel";
 import { isTauriRuntime } from "../workspace";
 import "../agent-grid.css";
 
@@ -65,6 +74,7 @@ type Props = {
   secondaryView: SecondaryView;
   onChangeSecondaryView: (view: SecondaryView) => void;
   renderSecondaryPanel: () => React.ReactNode;
+  onRefreshAgents?: () => Promise<void> | void;
 };
 
 type NodeStatus = "idle" | "waiting" | "running" | "done" | "stopped" | "error";
@@ -93,6 +103,11 @@ type GridNode = {
   name: string;
   role: string;
   model: string;
+  targetType?: StepTargetType | null;
+  targetId?: string | null;
+  providerId?: string | null;
+  externalSessionId?: string | null;
+  turnCount?: number;
   color: string;
   x: number;
   y: number;
@@ -119,6 +134,7 @@ type TaskChatMsg = {
 type StudioTask = {
   id: string;
   projectId?: string | null;
+  workspaceDir?: string | null;
   title: string;
   subtitle: string;
   status: NodeStatus;
@@ -129,13 +145,17 @@ type StudioTask = {
   selectedNodeId: string;
   openTabs: string[];
   activeTab: string; // nodeId
-  detailSubTab: "messages" | "details" | "steps" | "json";
+  detailSubTab: "messages" | "details" | "steps" | "cli" | "json";
   chatMessages: TaskChatMsg[];
   nodes: GridNode[];
   edges: GridEdge[];
 };
 
 const STORAGE_KEY = "agentgrid_studio_tasks_v1";
+const SIDEBAR_WIDTH_STORAGE_KEY = "agentgrid_studio_sidebar_width_v1";
+const DEFAULT_SIDEBAR_WIDTH = 276;
+const MIN_SIDEBAR_WIDTH = 220;
+const MAX_SIDEBAR_WIDTH = 540;
 const NODE_W = 244;
 const NODE_H = 146;
 
@@ -295,7 +315,9 @@ function loadStoredTasks(readyLabel: string): StudioTask[] {
           ...t,
           orchestratorModelKey: t.orchestratorModelKey || "auto",
           status: t.status === "running" ? "idle" : t.status,
-          nodes: t.nodes.map((n) => (n.status === "running" ? { ...n, status: "idle" } : n)),
+          nodes: t.nodes.map((n) =>
+            n.status === "running" || n.status === "waiting" ? { ...n, status: "idle" } : n,
+          ),
         }));
       }
     }
@@ -342,6 +364,7 @@ export function AgentGridStudio({
   secondaryView,
   onChangeSecondaryView,
   renderSecondaryPanel,
+  onRefreshAgents,
 }: Props) {
   const readyCliTools = useMemo(() => cliTools.filter((t) => t.state === "ready"), [cliTools]);
   const readySummary = useMemo(() => {
@@ -356,19 +379,34 @@ export function AgentGridStudio({
   }, [readyCliTools, modelOptions]);
 
   const [tasks, setTasks] = useState<StudioTask[]>(() => loadStoredTasks(readySummary));
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
   const [activeTaskId, setActiveTaskId] = useState<string>(() => tasks[0]?.id ?? "");
   const [searchQuery, setSearchQuery] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [paletteOpen, setPaletteOpen] = useState(false);
 
-  // Resizable bottom drawer & right chat panel state
+  // Resizable left sidebar, bottom drawer & right chat panel state
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY));
+      if (Number.isFinite(saved) && saved >= MIN_SIDEBAR_WIDTH && saved <= MAX_SIDEBAR_WIDTH) {
+        return Math.round(saved);
+      }
+    } catch {
+      // yoksay
+    }
+    return DEFAULT_SIDEBAR_WIDTH;
+  });
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+
   const [drawerHeight, setDrawerHeight] = useState(290);
   const [drawerCollapsed, setDrawerCollapsed] = useState(false);
   const [isResizing, setIsResizing] = useState(false);
   const lastExpandedHeightRef = useRef(290);
   const workspaceRef = useRef<HTMLDivElement | null>(null);
 
-  const [chatPanelWidth, setChatPanelWidth] = useState(390);
+  const [chatPanelWidth, setChatPanelWidth] = useState(420);
   const [isResizingChat, setIsResizingChat] = useState(false);
   const canvasScrollRef = useRef<HTMLDivElement | null>(null);
   const [isPanningCanvas, setIsPanningCanvas] = useState(false);
@@ -386,16 +424,43 @@ export function AgentGridStudio({
     general: "Genel",
   });
   const [runningTaskId, setRunningTaskId] = useState<string | null>(null);
+  const [liveStatusHint, setLiveStatusHint] = useState<string | null>(null);
+  const managerPlanStartedAtRef = useRef<number | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const activeRunIdRef = useRef<string | null>(null);
+  const stepNodeMapRef = useRef<Map<number, string>>(new Map());
+  const runSeqRef = useRef(0);
+  const sessionsHydratedRef = useRef(false);
+  const savedSnapshotsRef = useRef<Map<string, string>>(new Map());
+  const runCursorRef = useRef<Record<string, { runId: string; lastSeq: number }>>((() => {
+    try {
+      const raw = localStorage.getItem("mar.studio.runCursors.v1");
+      return raw ? (JSON.parse(raw) as Record<string, { runId: string; lastSeq: number }>) : {};
+    } catch {
+      return {};
+    }
+  })());
+  const reattachSessionRunRef = useRef<(taskId: string) => Promise<void>>(async () => undefined);
+  // İzole canlı CLI ring-buffer: tasks / localStorage / SQLite'a hiç yazılmaz (sıfır disk/grid yükü)
+  const cliLogsByNodeRef = useRef<Map<string, { parsed: string; raw: string }>>(new Map());
+  const [cliLogTick, setCliLogTick] = useState(0);
+  const [cliRawMode, setCliRawMode] = useState(false);
+
+  const appendCliLog = useCallback((nodeId: string, kind: "parsed" | "raw", chunk: string) => {
+    if (!nodeId || !chunk) return;
+    const prev = cliLogsByNodeRef.current.get(nodeId) ?? { parsed: "", raw: "" };
+    const next =
+      kind === "raw"
+        ? { ...prev, raw: (prev.raw + chunk).slice(-64_000) }
+        : { ...prev, parsed: (prev.parsed + chunk).slice(-64_000) };
+    cliLogsByNodeRef.current.set(nodeId, next);
+    setCliLogTick((v) => v + 1);
+  }, []);
+  const [pendingAutoStart, setPendingAutoStart] = useState<{ taskId: string; prompt: string } | null>(null);
   const [planning, setPlanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  // Memory profile editing
-  const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
-  const [noteDraft, setNoteDraft] = useState("");
-  const [scoreDraft, setScoreDraft] = useState("0.75");
   const [sessionMenu, setSessionMenu] = useState<{ x: number; y: number; taskId: string } | null>(null);
   const [nodeMenu, setNodeMenu] = useState<{ x: number; y: number; nodeId: string } | null>(null);
   const [projectMenu, setProjectMenu] = useState<{ x: number; y: number; projectId: string } | null>(null);
@@ -468,6 +533,29 @@ export function AgentGridStudio({
     }
   }
   const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const [pendingManagerApprovals, setPendingManagerApprovals] = useState<
+    Array<{
+      approvalId: string;
+      taskId: string;
+      action: ManagerAction;
+      summary: string;
+      busy?: boolean;
+    }>
+  >([]);
+
+  async function handleResolveManagerApproval(approvalId: string, approved: boolean) {
+    setPendingManagerApprovals((prev) =>
+      prev.map((item) => (item.approvalId === approvalId ? { ...item, busy: true } : item)),
+    );
+    try {
+      await respondToApproval(approvalId, approved);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Onay işlemi gönderilemedi.");
+      setPendingManagerApprovals((prev) =>
+        prev.map((item) => (item.approvalId === approvalId ? { ...item, busy: false } : item)),
+      );
+    }
+  }
   const chatMessagesEndRef = useRef<HTMLDivElement | null>(null);
   const [linkingFromNodeId, setLinkingFromNodeId] = useState<string | null>(null);
   const [singleRunPrompt, setSingleRunPrompt] = useState("");
@@ -510,6 +598,7 @@ export function AgentGridStudio({
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [creatingProject, setCreatingProject] = useState(false);
+  const [creatingProjectBusy, setCreatingProjectBusy] = useState(false);
   const [newProjectName, setNewProjectName] = useState("");
   const [newProjectColor, setNewProjectColor] = useState(PROJECT_COLORS[0]);
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
@@ -525,14 +614,118 @@ export function AgentGridStudio({
     [tasks, activeTaskId],
   );
 
-  // Persist tasks to localStorage
+  // Hydrate studio sessions from SQLite (migrating localStorage tasks on first load)
+  useEffect(() => {
+    let cancelled = false;
+    void fetchStudioSessions<Partial<StudioTask>>()
+      .then((res) => {
+        if (cancelled) return;
+        let hydratedActiveId = activeTaskId;
+        const remote = Array.isArray(res.sessions) ? res.sessions : [];
+        if (remote.length > 0) {
+          const inferWorkspaceDir = (s: Partial<StudioTask>): string | null => {
+            if (typeof s.workspaceDir === "string" && s.workspaceDir.trim()) {
+              return s.workspaceDir.trim();
+            }
+            const rawNodes = Array.isArray(s.nodes) ? (s.nodes as GridNode[]) : [];
+            const trig = rawNodes.find((n) => n.role === "Tetikleyici" || n.id.endsWith("_trig"));
+            const joDir =
+              trig?.jsonOutput && typeof trig.jsonOutput.workspaceDir === "string"
+                ? trig.jsonOutput.workspaceDir.trim()
+                : "";
+            if (joDir) return joDir;
+            const stepDetail = trig?.steps?.[0]?.detail?.trim() ?? "";
+            if (/^([a-zA-Z]:[\\/]|\/)/.test(stepDetail)) {
+              return stepDetail;
+            }
+            return null;
+          };
+
+          const normalized: StudioTask[] = remote
+            .filter((s): s is Partial<StudioTask> & { id: string } => typeof s?.id === "string" && Boolean(s.id))
+            .map((s) => {
+              const nodes = Array.isArray(s.nodes) ? (s.nodes as GridNode[]) : [];
+              const firstId = nodes[0]?.id ?? "";
+              return {
+                id: s.id,
+                projectId: s.projectId ?? null,
+                workspaceDir: inferWorkspaceDir(s),
+                title: s.title || "Görev Oturumu",
+                subtitle: s.subtitle || "",
+                status: s.status === "running" ? "idle" : ((s.status as NodeStatus) || "idle"),
+                updatedAt: s.updatedAt || nowShort(),
+                presetId: s.presetId || "builtin-preset-auto",
+                orchestratorModelKey: s.orchestratorModelKey || "auto",
+                plan: (s.plan as OrchestratorPlan | null) ?? null,
+                selectedNodeId: s.selectedNodeId || firstId,
+                openTabs: Array.isArray(s.openTabs) && s.openTabs.length > 0 ? s.openTabs : firstId ? [firstId] : [],
+                activeTab: s.selectedNodeId || firstId,
+                detailSubTab: "messages",
+                chatMessages: Array.isArray(s.chatMessages) ? (s.chatMessages as TaskChatMsg[]) : [],
+                nodes: nodes.map((n) => ({
+                  ...n,
+                  status: n.status === "running" || n.status === "waiting" ? "idle" : n.status,
+                })),
+                edges: Array.isArray(s.edges) ? (s.edges as GridEdge[]) : [],
+              };
+            });
+          if (normalized.length > 0) {
+            for (const item of normalized) {
+              savedSnapshotsRef.current.set(item.id, JSON.stringify(item));
+            }
+            tasksRef.current = normalized;
+            setTasks(normalized);
+            hydratedActiveId = normalized.some((t) => t.id === activeTaskId)
+              ? activeTaskId
+              : normalized[0].id;
+            setActiveTaskId(hydratedActiveId);
+            const activeHydrated = normalized.find((t) => t.id === hydratedActiveId);
+            onWorkspaceChange(activeHydrated?.workspaceDir ?? "");
+          }
+        }
+        sessionsHydratedRef.current = true;
+        if (hydratedActiveId) {
+          void reattachSessionRunRef.current(hydratedActiveId);
+        }
+      })
+      .catch(() => {
+        sessionsHydratedRef.current = true;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Persist tasks to localStorage + debounced sync to SQLite
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(tasks));
     } catch {
       // yoksay
     }
+    if (!sessionsHydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      for (const task of tasks) {
+        const serialized = JSON.stringify(task);
+        if (savedSnapshotsRef.current.get(task.id) === serialized) continue;
+        savedSnapshotsRef.current.set(task.id, serialized);
+        void saveStudioSession(task.id, task as unknown as Record<string, unknown>).catch(
+          () => undefined,
+        );
+      }
+    }, 650);
+    return () => window.clearTimeout(timer);
   }, [tasks]);
+
+  // Persist left sidebar width to localStorage
+  useEffect(() => {
+    if (isResizingSidebar) return;
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(sidebarWidth));
+    } catch {
+      // yoksay
+    }
+  }, [sidebarWidth, isResizingSidebar]);
 
   const loadMeta = useCallback(async () => {
     const [capRes, presetRes, projRes] = await Promise.all([
@@ -578,7 +771,7 @@ export function AgentGridStudio({
     const el = chatInputRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(140, Math.max(40, el.scrollHeight))}px`;
+    el.style.height = `${Math.min(180, Math.max(54, el.scrollHeight))}px`;
   }, [chatInput, showChatPanel]);
 
   useEffect(() => {
@@ -645,18 +838,28 @@ export function AgentGridStudio({
   }, []);
 
   function handleCreateTask() {
-    const next = createBlankTask(tasks.length + 1, readySummary);
+    const next: StudioTask = {
+      ...createBlankTask(tasks.length + 1, readySummary),
+      workspaceDir: null,
+    };
     setTasks((prev) => [next, ...prev]);
     setActiveTaskId(next.id);
+    onWorkspaceChange("");
     onChangeSecondaryView(null);
     setSessionMenu(null);
   }
 
   function handleCreateTaskInProject(projectId: string) {
-    const next = { ...createBlankTask(tasks.length + 1, readySummary), projectId };
+    const projectWs = projects.find((p) => p.id === projectId)?.workspaceDir?.trim() || null;
+    const next: StudioTask = {
+      ...createBlankTask(tasks.length + 1, readySummary),
+      projectId,
+      workspaceDir: projectWs,
+    };
     setTasks((prev) => [next, ...prev]);
     setCollapsedProjects((prev) => ({ ...prev, [projectId]: false }));
     setActiveTaskId(next.id);
+    onWorkspaceChange(projectWs ?? "");
     onChangeSecondaryView(null);
     setProjectMenu(null);
     setShowChatPanel(true);
@@ -691,6 +894,17 @@ export function AgentGridStudio({
     setActiveTaskId(taskId);
     onChangeSecondaryView(null);
     setSessionMenu(null);
+    const target = tasksRef.current.find((t) => t.id === taskId);
+    onWorkspaceChange(target?.workspaceDir ?? "");
+    if (!abortRef.current) {
+      void reattachSessionRunRef.current(taskId);
+    }
+  }
+
+  function handleWorkspaceDirChange(dir: string) {
+    onWorkspaceChange(dir);
+    const cleaned = dir.trim() || null;
+    updateTask(activeTaskId, (t) => ({ ...t, workspaceDir: cleaned }));
   }
 
   function renameSession(taskId: string) {
@@ -721,6 +935,8 @@ export function AgentGridStudio({
 
   function confirmDeleteSession(taskId: string) {
     setDialog(null);
+    savedSnapshotsRef.current.delete(taskId);
+    void deleteStudioSessionApi(taskId).catch(() => undefined);
     setTasks((prev) => {
       const next = prev.filter((t) => t.id !== taskId);
       if (next.length === 0) {
@@ -887,6 +1103,11 @@ export function AgentGridStudio({
         name: step.name,
         role: step.isSubAgent ? `Alt Ajan · ${baseRole}` : baseRole,
         model: step.targetLabel,
+        targetType: step.targetType,
+        targetId: step.targetId,
+        providerId: step.providerId,
+        externalSessionId: step.externalSessionId ?? null,
+        turnCount: 1,
         color: colors[idx % colors.length],
         x: 620 + depth * 290,
         y,
@@ -914,6 +1135,7 @@ export function AgentGridStudio({
         jsonOutput: {
           targetType: step.targetType,
           targetId: step.targetId,
+          providerId: step.providerId,
           model: step.model,
           score: step.score,
           isSubAgent: Boolean(step.isSubAgent),
@@ -993,7 +1215,7 @@ export function AgentGridStudio({
 
   function collectPriorSteps(task: StudioTask): PriorStepContext[] {
     return task.nodes
-      .filter((n) => n.stepIndex !== undefined && (n.status === "done" || n.status === "stopped" || n.status === "error" || n.status === "running"))
+      .filter((n) => !isChatTrigger(n) && !isManagerNode(n) && (n.status === "done" || n.status === "stopped" || n.status === "error" || n.status === "running"))
       .map((n) => {
         const lastOut = [...n.messages].reverse().find((m) => m.type === "output")?.text ?? "";
         return {
@@ -1004,11 +1226,380 @@ export function AgentGridStudio({
       });
   }
 
-  function handleOrchestrationEvent(taskId: string, ev: OrchestrationEvent) {
+  function extractConversationHistory(node: GridNode): Array<{ role: "user" | "assistant"; content: string }> {
+    const history: Array<{ role: "user" | "assistant"; content: string }> = [];
+    for (const m of node.messages) {
+      const clean = m.text.trim();
+      if (!clean || clean === "(Çıktı yok)") continue;
+      if (m.type === "input" || m.type === "handoff") {
+        history.push({ role: "user", content: clean.slice(0, 4000) });
+      } else if (m.type === "output") {
+        history.push({ role: "assistant", content: clean.slice(0, 4000) });
+      }
+    }
+    return history.slice(-16);
+  }
+
+  function collectExistingGridAgents(task: StudioTask): ExistingGridAgent[] {
+    return task.nodes
+      .filter((n) => !isChatTrigger(n) && !isManagerNode(n))
+      .map((n) => {
+        const jo = (n.jsonOutput ?? {}) as Record<string, unknown>;
+        const targetTypeRaw = n.targetType ?? (typeof jo.targetType === "string" ? jo.targetType : null);
+        const targetType: StepTargetType | null =
+          targetTypeRaw === "cli" || targetTypeRaw === "agent" || targetTypeRaw === "model"
+            ? targetTypeRaw
+            : null;
+        const targetId = n.targetId ?? (typeof jo.targetId === "string" ? jo.targetId : null);
+        const providerId = n.providerId ?? (typeof jo.providerId === "string" ? jo.providerId : null);
+        const rawModel = typeof jo.model === "string" ? jo.model : null;
+        const externalSessionId =
+          n.externalSessionId ??
+          (typeof jo.externalSessionId === "string" ? jo.externalSessionId : null);
+        const lastOut = [...n.messages].reverse().find((m) => m.type === "output")?.text ?? "";
+        return {
+          id: n.id,
+          name: n.name,
+          role: n.role,
+          targetType,
+          targetId,
+          providerId,
+          model: rawModel,
+          targetLabel: n.model,
+          status: n.status,
+          externalSessionId,
+          lastOutput: lastOut.trim(),
+          conversationHistory: extractConversationHistory(n),
+        };
+      });
+  }
+
+  function resolveStepNodeId(taskId: string, stepIndex: number): string {
+    return stepNodeMapRef.current.get(stepIndex) ?? `${taskId}_step_${stepIndex}`;
+  }
+
+  function mergePlanIntoGraph(
+    task: StudioTask,
+    nextPlan: OrchestratorPlan,
+    runSeq: string,
+  ): {
+    nextNodes: GridNode[];
+    nextEdges: GridEdge[];
+    stepNodeMap: Map<number, string>;
+    focusNodeId: string | null;
+  } {
+    const t = nowFull();
+    const colors = ["#10b981", "#f59e0b", "#ec4899", "#06b6d4", "#a855f7"];
+    const nextNodes: GridNode[] = task.nodes.map((n) => ({
+      ...n,
+      messages: [...n.messages],
+      steps: [...n.steps],
+    }));
+    const nextEdges: GridEdge[] = [...task.edges];
+    const edgeSet = new Set(nextEdges.map((e) => `${e.from}->${e.to}`));
+    const addEdge = (from: string, to: string) => {
+      if (!from || !to || from === to) return;
+      const key = `${from}->${to}`;
+      if (!edgeSet.has(key)) {
+        edgeSet.add(key);
+        nextEdges.push({ from, to });
+      }
+    };
+
+    const trigNode = nextNodes.find((n) => isChatTrigger(n));
+    const managerNode = nextNodes.find((n) => isManagerNode(n));
+    if (trigNode) {
+      trigNode.status = "done";
+      const lastTrig = trigNode.messages[trigNode.messages.length - 1];
+      if (!lastTrig || lastTrig.text !== nextPlan.task) {
+        trigNode.messages.push({
+          from: "Kullanıcı",
+          to: trigNode.name,
+          time: t,
+          type: "input",
+          text: nextPlan.task,
+        });
+      }
+    }
+    if (managerNode) {
+      const planDurSec = managerPlanStartedAtRef.current
+        ? `${Math.max(0.1, (Date.now() - managerPlanStartedAtRef.current) / 1000).toFixed(1)}s`
+        : "0.1s";
+      managerNode.status = "done";
+      managerNode.duration = planDurSec;
+      managerNode.steps = managerNode.steps.map((st) =>
+        st.tool === "manager.plan" && st.status === "running"
+          ? {
+              ...st,
+              name: "Plan Hazırlandı",
+              duration: planDurSec,
+              status: "done",
+              detail: nextPlan.reasoning.slice(0, 140),
+            }
+          : st,
+      );
+      managerNode.messages.push(
+        { from: "Sohbet Girişi", to: managerNode.name, time: t, type: "input", text: nextPlan.task },
+        { from: managerNode.name, to: "İç Düşünce", time: t, type: "thought", text: nextPlan.reasoning },
+      );
+      if (nextPlan.steps.length > 0) {
+        managerNode.messages.push({
+          from: managerNode.name,
+          to: nextPlan.steps.map((s) => s.name).join(" → "),
+          time: t,
+          type: "handoff",
+          text: nextPlan.steps
+            .map(
+              (s, idx) =>
+                `[${idx + 1}] ${s.action === "continue" ? "↻ Devam: " : "+ Yeni: "}${s.name} ⇒ ${s.targetLabel}`,
+            )
+            .join("\n"),
+        });
+      }
+    }
+
+    const stepNodeMap = new Map<number, string>();
+    const stepIdToNodeId = new Map<string, string>();
+    const existingById = new Map(nextNodes.map((n) => [n.id, n]));
+    let focusNodeId: string | null = null;
+
+    // 1. Her adım için hedef düğümü belirle (mevcut ajanı devam ettir veya yeni düğüm ekle)
+    nextPlan.steps.forEach((step, idx) => {
+      if (step.action === "continue" && step.existingNodeId && existingById.has(step.existingNodeId)) {
+        const target = existingById.get(step.existingNodeId)!;
+        const nextTurn = (target.turnCount ?? 1) + 1;
+        target.stepIndex = idx;
+        target.turnCount = nextTurn;
+        target.status = "idle";
+        target.messages.push({
+          from: "Yönetici Ajan",
+          to: `${target.name} (Tur #${nextTurn})`,
+          time: t,
+          type: "input",
+          text: `${step.instruction}\n\nDevam gerekçesi: ${step.reason}`,
+        });
+        target.steps.push({
+          name: `Devam Turu #${nextTurn}`,
+          tool: `${step.targetType}.${step.targetId}`,
+          duration: "—",
+          status: "idle",
+          detail: step.targetLabel,
+        });
+        stepNodeMap.set(idx, target.id);
+        stepIdToNodeId.set(step.id, target.id);
+        if (!focusNodeId) focusNodeId = target.id;
+        return;
+      }
+
+      const newNodeId = `${task.id}_r${runSeq}_s${idx}`;
+      const baseRole =
+        step.targetType === "cli" ? "Oturumlu CLI" : step.targetType === "agent" ? "Ajan" : "Model";
+
+      // Bağlanacak referans düğümün konumuna göre çakışmayan koordinat hesapla
+      const anchorIds = [
+        ...(step.connectFromNodeIds ?? []),
+        ...(step.dependsOn ?? []).map((dep) => stepIdToNodeId.get(dep) ?? dep),
+        ...(step.parentStepId ? [stepIdToNodeId.get(step.parentStepId) ?? step.parentStepId] : []),
+      ].filter((id) => existingById.has(id));
+
+      const anchors = anchorIds.map((id) => existingById.get(id)!);
+      const maxExistingX = nextNodes.reduce((acc, n) => Math.max(acc, n.x), 330);
+      const candidateX =
+        anchors.length > 0
+          ? Math.max(...anchors.map((a) => a.x)) + 290
+          : maxExistingX + 290;
+      let candidateY =
+        anchors.length > 0
+          ? Math.round(anchors.reduce((sum, a) => sum + a.y, 0) / anchors.length)
+          : 110;
+      while (
+        nextNodes.some((n) => Math.abs(n.x - candidateX) < 210 && Math.abs(n.y - candidateY) < 115)
+      ) {
+        candidateY += 155;
+      }
+
+      const spawned: GridNode = {
+        id: newNodeId,
+        stepIndex: idx,
+        name: step.name,
+        role: step.isSubAgent ? `Alt Ajan · ${baseRole}` : baseRole,
+        model: step.targetLabel,
+        targetType: step.targetType,
+        targetId: step.targetId,
+        providerId: step.providerId,
+        externalSessionId: step.externalSessionId ?? null,
+        turnCount: 1,
+        color: colors[(nextNodes.length + idx) % colors.length],
+        x: candidateX,
+        y: candidateY,
+        status: "idle",
+        duration: "—",
+        systemPrompt: step.instruction,
+        messages: [
+          {
+            from: "Yönetici Ajan",
+            to: step.name,
+            time: t,
+            type: "input",
+            text: `${step.instruction}\n\nSeçim gerekçesi: ${step.reason}`,
+          },
+        ],
+        steps: [
+          {
+            name: "Kanal Ataması",
+            tool: `${step.targetType}.${step.targetId}`,
+            duration: "—",
+            status: "idle",
+            detail: step.targetLabel,
+          },
+        ],
+        jsonOutput: {
+          targetType: step.targetType,
+          targetId: step.targetId,
+          providerId: step.providerId,
+          model: step.model,
+          score: step.score,
+          isSubAgent: Boolean(step.isSubAgent),
+          dependsOn: step.dependsOn ?? [],
+        },
+      };
+
+      nextNodes.push(spawned);
+      existingById.set(spawned.id, spawned);
+      stepNodeMap.set(idx, spawned.id);
+      stepIdToNodeId.set(step.id, spawned.id);
+      if (!focusNodeId) focusNodeId = spawned.id;
+    });
+
+    // 2. Yeni kenarları mevcut grafa ekle
+    nextPlan.steps.forEach((step, idx) => {
+      const targetNodeId = stepNodeMap.get(idx);
+      if (!targetNodeId) return;
+      const upstreamNodeIds = new Set<string>();
+      for (const cid of step.connectFromNodeIds ?? []) {
+        if (existingById.has(cid)) upstreamNodeIds.add(cid);
+      }
+      if (step.parentStepId && stepIdToNodeId.has(step.parentStepId)) {
+        upstreamNodeIds.add(stepIdToNodeId.get(step.parentStepId)!);
+      }
+      for (const depId of step.dependsOn ?? []) {
+        if (stepIdToNodeId.has(depId)) {
+          upstreamNodeIds.add(stepIdToNodeId.get(depId)!);
+        }
+      }
+      if (upstreamNodeIds.size === 0 && step.action !== "continue" && managerNode) {
+        addEdge(managerNode.id, targetNodeId);
+      } else {
+        for (const fromId of upstreamNodeIds) {
+          addEdge(fromId, targetNodeId);
+        }
+      }
+    });
+
+    return { nextNodes, nextEdges, stepNodeMap, focusNodeId };
+  }
+
+  function persistRunCursor(taskId: string, runId: string, lastSeq: number) {
+    runCursorRef.current[taskId] = { runId, lastSeq };
+    try {
+      localStorage.setItem("mar.studio.runCursors.v1", JSON.stringify(runCursorRef.current));
+    } catch {
+      // yoksay
+    }
+  }
+
+  function setManagerNodePlanning(taskId: string, detailMessage: string, promptText?: string) {
+    if (!managerPlanStartedAtRef.current) {
+      managerPlanStartedAtRef.current = Date.now();
+    }
+    setLiveStatusHint(detailMessage);
+    const tFull = nowFull();
+    updateTask(taskId, (t) => ({
+      ...t,
+      status: "running",
+      nodes: t.nodes.map((n) => {
+        if (isChatTrigger(n) && promptText) {
+          const lastMsg = n.messages[n.messages.length - 1];
+          const nextMsgs =
+            lastMsg?.text === promptText
+              ? n.messages
+              : [
+                  ...n.messages,
+                  { from: "Kullanıcı", to: n.name, time: tFull, type: "input" as const, text: promptText },
+                ];
+          return { ...n, status: "done", duration: "0.1s", messages: nextMsgs };
+        }
+        if (isManagerNode(n)) {
+          const hasRunningPlanStep = n.steps.some(
+            (st) => st.tool === "manager.plan" && st.status === "running",
+          );
+          const nextSteps = hasRunningPlanStep
+            ? n.steps.map((st) =>
+                st.tool === "manager.plan" && st.status === "running"
+                  ? { ...st, detail: detailMessage }
+                  : st,
+              )
+            : [
+                ...n.steps,
+                {
+                  name: "Görev Planlanıyor",
+                  tool: "manager.plan",
+                  duration: "…",
+                  status: "running" as const,
+                  detail: detailMessage,
+                },
+              ];
+          const lastMsg = n.messages[n.messages.length - 1];
+          const nextMsgs =
+            lastMsg?.to === "Planlama"
+              ? [...n.messages.slice(0, -1), { ...lastMsg, text: detailMessage }]
+              : [
+                  ...n.messages,
+                  {
+                    from: n.name,
+                    to: "Planlama",
+                    time: tFull,
+                    type: "thought" as const,
+                    text: detailMessage,
+                  },
+                ];
+          return {
+            ...n,
+            status: "running",
+            duration: "…",
+            messages: nextMsgs,
+            steps: nextSteps,
+          };
+        }
+        return n;
+      }),
+    }));
+  }
+
+  function handleOrchestrationEvent(taskId: string, ev: SequencedOrchestrationEvent) {
+    const evSeq = typeof ev._seq === "number" ? ev._seq : 0;
+    const currentRunId =
+      ev.type === "run_started"
+        ? ev.runId
+        : activeRunIdRef.current ?? runCursorRef.current[taskId]?.runId ?? null;
+    if (evSeq > 0 && currentRunId) {
+      const prevCursor = runCursorRef.current[taskId];
+      if (prevCursor && prevCursor.runId === currentRunId && evSeq <= prevCursor.lastSeq) {
+        return;
+      }
+      runCursorRef.current[taskId] = { runId: currentRunId, lastSeq: evSeq };
+      if (ev.type !== "step_delta" || evSeq % 8 === 0) {
+        persistRunCursor(taskId, currentRunId, evSeq);
+      }
+    }
+
     if (ev.type === "run_started") {
       activeRunIdRef.current = ev.runId;
       setActiveRunId(ev.runId);
+      persistRunCursor(taskId, ev.runId, evSeq);
       pendingRagSourcesRef.current = [];
+    } else if (ev.type === "manager_planning") {
+      setManagerNodePlanning(taskId, ev.message);
     } else if (ev.type === "rag_context") {
       pendingRagSourcesRef.current = ev.sources;
       const fileSources = ev.sources.filter((source) => source.kind === "file");
@@ -1041,32 +1632,348 @@ export function AgentGridStudio({
         ],
       }));
     } else if (ev.type === "plan_ready") {
-      const { nextNodes, nextEdges } = buildGraphFromPlan(taskId, ev.plan);
+      setLiveStatusHint(null);
+      const snapshotTask = tasksRef.current.find((item) => item.id === taskId);
+      // Yeniden bağlanma/replay sırasında aynı planId zaten tuvalde varsa düğümleri çoğaltma; eşlemeyi yenile
+      if (snapshotTask?.plan?.planId === ev.plan.planId && snapshotTask.nodes.length > 2) {
+        const rebuilt = new Map<number, string>();
+        for (const n of snapshotTask.nodes) {
+          if (typeof n.stepIndex === "number" && n.stepIndex >= 0) {
+            rebuilt.set(n.stepIndex, n.id);
+          }
+        }
+        stepNodeMapRef.current = rebuilt;
+        return;
+      }
+      runSeqRef.current += 1;
+      const runSeq = String(runSeqRef.current);
+      const hasExistingWorkersSync = Boolean(
+        snapshotTask?.nodes.some((n) => !isChatTrigger(n) && !isManagerNode(n)),
+      );
+      const shouldPreserveSync = Boolean(ev.plan.preserveGrid || hasExistingWorkersSync);
+      const precomputedMap = new Map<number, string>();
+      if (shouldPreserveSync) {
+        const existingIds = new Set((snapshotTask?.nodes ?? []).map((n) => n.id));
+        ev.plan.steps.forEach((step, idx) => {
+          if (step.action === "continue" && step.existingNodeId && existingIds.has(step.existingNodeId)) {
+            precomputedMap.set(idx, step.existingNodeId);
+          } else {
+            precomputedMap.set(idx, `${taskId}_r${runSeq}_s${idx}`);
+          }
+        });
+      } else {
+        ev.plan.steps.forEach((_, idx) => precomputedMap.set(idx, `${taskId}_step_${idx}`));
+      }
+      stepNodeMapRef.current = precomputedMap;
+
       updateTask(taskId, (t) => {
+        const hasExistingWorkers = t.nodes.some((n) => !isChatTrigger(n) && !isManagerNode(n));
+        const shouldPreserve = Boolean(ev.plan.preserveGrid || hasExistingWorkers);
         const lastMsg = t.chatMessages[t.chatMessages.length - 1];
         const alreadyLogged =
           lastMsg?.role === "agent" && lastMsg.text.includes(ev.plan.reasoning);
+        const nextChatMessages = alreadyLogged
+          ? t.chatMessages
+          : [
+              ...t.chatMessages,
+              {
+                sender: "Yönetici Ajan",
+                role: "agent" as const,
+                time: nowShort(),
+                text: ev.plan.reasoning,
+              },
+            ];
+
+        if (shouldPreserve) {
+          const merged = mergePlanIntoGraph(t, ev.plan, runSeq);
+          const nextSelected = merged.focusNodeId ?? t.selectedNodeId;
+          const nextTabs =
+            merged.focusNodeId && !t.openTabs.includes(merged.focusNodeId)
+              ? [...t.openTabs, merged.focusNodeId]
+              : t.openTabs;
+          return {
+            ...t,
+            plan: ev.plan,
+            nodes: merged.nextNodes,
+            edges: merged.nextEdges,
+            selectedNodeId: nextSelected,
+            openTabs: nextTabs,
+            activeTab: nextSelected,
+            chatMessages: nextChatMessages,
+          };
+        }
+
+        const { nextNodes, nextEdges } = buildGraphFromPlan(taskId, ev.plan);
+        const planDurSec = managerPlanStartedAtRef.current
+          ? `${Math.max(0.1, (Date.now() - managerPlanStartedAtRef.current) / 1000).toFixed(1)}s`
+          : "0.1s";
+        managerPlanStartedAtRef.current = null;
         return {
           ...t,
           plan: ev.plan,
-          nodes: nextNodes,
+          nodes: nextNodes.map((n) => (isManagerNode(n) ? { ...n, duration: planDurSec } : n)),
           edges: nextEdges,
-          chatMessages: alreadyLogged
+          chatMessages: nextChatMessages,
+        };
+      });
+    } else if (ev.type === "manager_action_approval") {
+      setPendingManagerApprovals((prev) => [
+        ...prev.filter((item) => item.approvalId !== ev.approvalId),
+        {
+          approvalId: ev.approvalId,
+          taskId,
+          action: ev.action,
+          summary: ev.summary,
+        },
+      ]);
+      updateTask(taskId, (t) => ({
+        ...t,
+        chatMessages: [
+          ...t.chatMessages,
+          {
+            sender: "Yönetici Ajan",
+            role: "agent",
+            time: nowShort(),
+            text: `⏳ Onayınız bekleniyor: ${ev.summary}`,
+          },
+        ],
+      }));
+    } else if (ev.type === "manager_action_result") {
+      setPendingManagerApprovals((prev) =>
+        prev.filter((item) => item.approvalId !== ev.approvalId),
+      );
+      updateTask(taskId, (t) => ({
+        ...t,
+        chatMessages: [
+          ...t.chatMessages,
+          {
+            sender: "Yönetici Ajan",
+            role: "agent",
+            time: nowShort(),
+            text: ev.approved && ev.ok ? `✓ ${ev.output}` : `✗ ${ev.output}`,
+          },
+        ],
+      }));
+      if (ev.approved && ev.ok) {
+        if (ev.action.type === "open_new_chat") {
+          openManagedNewSession({
+            title: ev.action.title || "Yeni sohbet",
+            initialTask: ev.action.initialMessage || "",
+            autoStart: Boolean(ev.action.autoStart && ev.action.initialMessage),
+            contextSummary: ev.action.contextSummary,
+          });
+        } else if (ev.action.type === "update_agent_instructions") {
+          void Promise.resolve(onRefreshAgents?.()).catch(() => undefined);
+          pushToast("success", ev.output);
+        }
+      }
+    } else if (ev.type === "open_new_session_requested") {
+      openManagedNewSession({
+        title: ev.title,
+        initialTask: ev.initialTask,
+        autoStart: ev.autoStart,
+        contextSummary: ev.contextSummary,
+      });
+    } else if (ev.type === "manager_live_reply") {
+      updateTask(taskId, (t) => ({
+        ...t,
+        chatMessages: [
+          ...t.chatMessages,
+          {
+            sender: "Yönetici Ajan",
+            role: "agent",
+            time: nowShort(),
+            text: ev.message,
+          },
+        ],
+      }));
+    } else if (ev.type === "manager_supervision") {
+      const nodeId = resolveStepNodeId(taskId, ev.stepIndex);
+      const elapsedSec = Math.round(ev.elapsedMs / 1000);
+      const silentSec = Math.round(ev.silentMs / 1000);
+      const supervisor = ev.supervisorName?.trim() || "Yönetici Ajan";
+      const label =
+        ev.action === "wait"
+          ? `${supervisor} Denetimi (${elapsedSec}s) — Bekleniyor`
+          : ev.action === "cancel_and_reassign"
+            ? `${supervisor} Devretme → ${ev.newTargetLabel ?? "Alternatif kanal"}`
+            : ev.action === "revise_and_restart"
+              ? `${supervisor} Yeniden Başlatma`
+              : `${supervisor} İptal`;
+      updateTask(taskId, (t) => ({
+        ...t,
+        nodes: t.nodes.map((n) =>
+          n.id === nodeId
+            ? {
+                ...n,
+                steps: [
+                  ...n.steps,
+                  {
+                    name: label,
+                    tool: ev.parentStepIndex != null ? "parent.supervise" : "manager.supervise",
+                    duration: `${elapsedSec}s`,
+                    status: ev.action === "abort_step" ? "stopped" : "done",
+                    detail: `${ev.reason} (sessiz: ${silentSec}s)`,
+                  },
+                ],
+              }
+            : n,
+        ),
+        chatMessages:
+          ev.action === "wait"
             ? t.chatMessages
             : [
                 ...t.chatMessages,
                 {
-                  sender: "Yönetici Ajan",
+                  sender: `${supervisor} (Denetim)`,
                   role: "agent",
                   time: nowShort(),
-                  text: ev.plan.reasoning,
+                  text: `${label}: ${ev.reason}`,
                 },
               ],
+      }));
+    } else if (ev.type === "step_reassigned") {
+      const nodeId = resolveStepNodeId(taskId, ev.stepIndex);
+      const tNow = nowFull();
+      updateTask(taskId, (t) => ({
+        ...t,
+        nodes: t.nodes.map((n) =>
+          n.id === nodeId
+            ? {
+                ...n,
+                model: ev.step.targetLabel,
+                targetType: ev.step.targetType,
+                targetId: ev.step.targetId,
+                providerId: ev.step.providerId,
+                externalSessionId: ev.step.externalSessionId ?? null,
+                systemPrompt: ev.step.instruction,
+                turnCount: (n.turnCount ?? 1) + 1,
+                status: "idle",
+                messages: [
+                  ...n.messages,
+                  {
+                    from: "Yönetici Ajan (Denetim)",
+                    to: `${n.name} (Deneme #${ev.attempt})`,
+                    time: tNow,
+                    type: "handoff",
+                    text: `${ev.reason}\n\nYeni kanal: ${ev.step.targetLabel}\nGüncel talimat:\n${ev.step.instruction}`,
+                  },
+                ],
+                steps: [
+                  ...n.steps,
+                  {
+                    name: `Yeniden Atama (#${ev.attempt})`,
+                    tool: `${ev.step.targetType}.${ev.step.targetId}`,
+                    duration: "—",
+                    status: "idle",
+                    detail: `${ev.step.targetLabel} — ${ev.reason}`,
+                  },
+                ],
+                jsonOutput: {
+                  ...n.jsonOutput,
+                  targetType: ev.step.targetType,
+                  targetId: ev.step.targetId,
+                  providerId: ev.step.providerId,
+                  model: ev.step.model,
+                  reassignedAttempt: ev.attempt,
+                },
+              }
+            : n,
+        ),
+      }));
+    } else if (ev.type === "step_appended") {
+      const newNodeId = `${taskId}_r${runSeqRef.current}_dyn_${ev.stepIndex}`;
+      stepNodeMapRef.current.set(ev.stepIndex, newNodeId);
+      const tNow = nowFull();
+      const colors = ["#10b981", "#f59e0b", "#ec4899", "#06b6d4", "#a855f7"];
+      updateTask(taskId, (t) => {
+        const managerNode = t.nodes.find((n) => isManagerNode(n));
+        const depNodeIds = ev.dependsOnIndices
+          .map((dIdx) => resolveStepNodeId(taskId, dIdx))
+          .filter((id) => t.nodes.some((n) => n.id === id));
+        const anchors = depNodeIds
+          .map((id) => t.nodes.find((n) => n.id === id))
+          .filter((n): n is GridNode => Boolean(n));
+        const maxX = t.nodes.reduce((acc, n) => Math.max(acc, n.x), 330);
+        const candidateX =
+          anchors.length > 0 ? Math.max(...anchors.map((a) => a.x)) + 290 : maxX + 290;
+        let candidateY =
+          anchors.length > 0
+            ? Math.round(anchors.reduce((sum, a) => sum + a.y, 0) / anchors.length)
+            : 110;
+        while (
+          t.nodes.some(
+            (n) => Math.abs(n.x - candidateX) < 210 && Math.abs(n.y - candidateY) < 115,
+          )
+        ) {
+          candidateY += 155;
+        }
+        const baseRole =
+          ev.step.targetType === "cli"
+            ? "Oturumlu CLI"
+            : ev.step.targetType === "agent"
+              ? "Ajan"
+              : "Model";
+        const appended: GridNode = {
+          id: newNodeId,
+          stepIndex: ev.stepIndex,
+          name: ev.step.name,
+          role: baseRole,
+          model: ev.step.targetLabel,
+          targetType: ev.step.targetType,
+          targetId: ev.step.targetId,
+          providerId: ev.step.providerId,
+          externalSessionId: null,
+          turnCount: 1,
+          color: colors[(t.nodes.length + ev.stepIndex) % colors.length],
+          x: candidateX,
+          y: candidateY,
+          status: "idle",
+          duration: "—",
+          systemPrompt: ev.step.instruction,
+          messages: [
+            {
+              from: "Yönetici Ajan",
+              to: ev.step.name,
+              time: tNow,
+              type: "input",
+              text: `${ev.step.instruction}\n\nEklenme gerekçesi: ${ev.reason}`,
+            },
+          ],
+          steps: [
+            {
+              name: "Canlı Görev Eklendi",
+              tool: `${ev.step.targetType}.${ev.step.targetId}`,
+              duration: "—",
+              status: "idle",
+              detail: ev.step.targetLabel,
+            },
+          ],
+          jsonOutput: {
+            targetType: ev.step.targetType,
+            targetId: ev.step.targetId,
+            providerId: ev.step.providerId,
+            model: ev.step.model,
+            dynamicAppend: true,
+          },
+        };
+        const newEdges: GridEdge[] =
+          depNodeIds.length > 0
+            ? depNodeIds.map((from) => ({ from, to: newNodeId }))
+            : managerNode
+              ? [{ from: managerNode.id, to: newNodeId }]
+              : [];
+        return {
+          ...t,
+          nodes: [...t.nodes, appended],
+          edges: [...t.edges, ...newEdges],
+          openTabs: t.openTabs.includes(newNodeId) ? t.openTabs : [...t.openTabs, newNodeId],
         };
       });
     } else if (ev.type === "subagent_spawned") {
-      const parentNodeId = `${taskId}_step_${ev.parentStepIndex}`;
-      const newNodeId = `${taskId}_step_${ev.stepIndex}`;
+      const parentNodeId = resolveStepNodeId(taskId, ev.parentStepIndex);
+      const newNodeId = `${taskId}_r${runSeqRef.current}_sub_${ev.stepIndex}`;
+      stepNodeMapRef.current.set(ev.stepIndex, newNodeId);
       const tNow = nowFull();
       updateTask(taskId, (t) => {
         const parent = t.nodes.find((n) => n.id === parentNodeId);
@@ -1081,13 +1988,20 @@ export function AgentGridStudio({
         ) {
           candidateY += 120;
         }
+        const depth = ev.step.depth ?? 1;
+        const depthColors = ["#a855f7", "#06b6d4", "#ec4899", "#f59e0b", "#10b981"];
         const subNode: GridNode = {
           id: newNodeId,
           stepIndex: ev.stepIndex,
           name: ev.step.name,
-          role: "Alt Ajan · Dinamik",
+          role: depth > 1 ? `Alt Ajan · Sv.${depth}` : "Alt Ajan · Dinamik",
           model: ev.step.targetLabel,
-          color: "#a855f7",
+          targetType: ev.step.targetType,
+          targetId: ev.step.targetId,
+          providerId: ev.step.providerId,
+          externalSessionId: ev.step.externalSessionId ?? null,
+          turnCount: 1,
+          color: depthColors[(depth - 1) % depthColors.length],
           x: candidateX,
           y: candidateY,
           status: "idle",
@@ -1104,7 +2018,7 @@ export function AgentGridStudio({
           ],
           steps: [
             {
-              name: "Alt Ajan Açıldı",
+              name: depth > 1 ? `Alt Ajan Açıldı (Sv.${depth})` : "Alt Ajan Açıldı",
               tool: "subagent.spawn",
               duration: "0ms",
               status: "done",
@@ -1113,8 +2027,10 @@ export function AgentGridStudio({
           ],
           jsonOutput: {
             parentStepIndex: ev.parentStepIndex,
+            depth,
             targetType: ev.step.targetType,
             targetId: ev.step.targetId,
+            providerId: ev.step.providerId,
             model: ev.step.model,
             isSubAgent: true,
           },
@@ -1127,8 +2043,48 @@ export function AgentGridStudio({
           openTabs: t.openTabs.includes(newNodeId) ? t.openTabs : [...t.openTabs, newNodeId],
         };
       });
+    } else if (ev.type === "subagent_continued") {
+      const parentNodeId = resolveStepNodeId(taskId, ev.parentStepIndex);
+      const childNodeId = resolveStepNodeId(taskId, ev.stepIndex);
+      const tNow = nowFull();
+      updateTask(taskId, (t) => {
+        const parentName = t.nodes.find((n) => n.id === parentNodeId)?.name ?? "Üst Ajan";
+        return {
+          ...t,
+          nodes: t.nodes.map((n) =>
+            n.id === childNodeId
+              ? {
+                  ...n,
+                  status: "idle",
+                  turnCount: ev.turn,
+                  systemPrompt: ev.instruction,
+                  messages: [
+                    ...n.messages,
+                    {
+                      from: parentName,
+                      to: n.name,
+                      time: tNow,
+                      type: "handoff",
+                      text: ev.instruction,
+                    },
+                  ],
+                  steps: [
+                    ...n.steps,
+                    {
+                      name: `Üst Ajan Devam İstedi (Tur #${ev.turn})`,
+                      tool: "subagent.continue",
+                      duration: "…",
+                      status: "running",
+                      detail: ev.instruction.slice(0, 140),
+                    },
+                  ],
+                }
+              : n,
+          ),
+        };
+      });
     } else if (ev.type === "step_waiting") {
-      const nodeId = `${taskId}_step_${ev.stepIndex}`;
+      const nodeId = resolveStepNodeId(taskId, ev.stepIndex);
       updateTask(taskId, (t) => ({
         ...t,
         nodes: t.nodes.map((n) =>
@@ -1150,8 +2106,25 @@ export function AgentGridStudio({
             : n,
         ),
       }));
+    } else if (ev.type === "step_session") {
+      const nodeId = ev.existingNodeId || resolveStepNodeId(taskId, ev.stepIndex);
+      updateTask(taskId, (t) => ({
+        ...t,
+        nodes: t.nodes.map((n) =>
+          n.id === nodeId
+            ? {
+                ...n,
+                externalSessionId: ev.externalSessionId,
+                jsonOutput: {
+                  ...n.jsonOutput,
+                  externalSessionId: ev.externalSessionId,
+                },
+              }
+            : n,
+        ),
+      }));
     } else if (ev.type === "step_start") {
-      const nodeId = `${taskId}_step_${ev.stepIndex}`;
+      const nodeId = resolveStepNodeId(taskId, ev.stepIndex);
       updateTask(taskId, (t) => ({
         ...t,
         selectedNodeId: nodeId,
@@ -1175,7 +2148,7 @@ export function AgentGridStudio({
             : [
                 ...n.steps,
                 {
-                  name: "Görev Yürütülüyor",
+                  name: ev.step.action === "continue" ? "Oturum Devam Ediyor" : "Görev Yürütülüyor",
                   tool: `${ev.step.targetType}.${ev.step.targetId}`,
                   duration: "…",
                   status: "running" as NodeStatus,
@@ -1201,7 +2174,8 @@ export function AgentGridStudio({
         }),
       }));
     } else if (ev.type === "step_delta") {
-      const nodeId = `${taskId}_step_${ev.stepIndex}`;
+      const nodeId = resolveStepNodeId(taskId, ev.stepIndex);
+      if (nodeId) appendCliLog(nodeId, "parsed", ev.text);
       updateTask(taskId, (t) => ({
         ...t,
         nodes: t.nodes.map((n) => {
@@ -1216,8 +2190,44 @@ export function AgentGridStudio({
           return { ...n, messages: msgs };
         }),
       }));
+    } else if (ev.type === "step_activity") {
+      const nodeId = resolveStepNodeId(taskId, ev.stepIndex);
+      const line = ev.text.trim();
+      if (line) {
+        if (nodeId) appendCliLog(nodeId, "parsed", `[${nowFull()}] ${line}\n`);
+        updateTask(taskId, (t) => ({
+          ...t,
+          nodes: t.nodes.map((n) => {
+            if (n.id !== nodeId) return n;
+            const msgs = [...n.messages];
+            const last = msgs[msgs.length - 1];
+            const ts = nowFull();
+            const entry = `[${ts}] ${line}`;
+            if (last && last.type === "thought" && last.to === "CLI Akışı") {
+              const combined = `${last.text}\n${entry}`.slice(-8000);
+              msgs[msgs.length - 1] = { ...last, time: ts, text: combined };
+            } else {
+              msgs.push({ from: n.name, to: "CLI Akışı", time: ts, type: "thought", text: entry });
+            }
+            const steps = n.steps.map((s, idx) =>
+              idx === n.steps.length - 1 && s.status === "running"
+                ? { ...s, detail: line.slice(0, 180) }
+                : s,
+            );
+            return { ...n, messages: msgs, steps };
+          }),
+        }));
+      }
+    } else if (ev.type === "step_cli_chunk") {
+      const nodeId = resolveStepNodeId(taskId, ev.stepIndex);
+      if (nodeId) {
+        appendCliLog(nodeId, "raw", ev.text);
+        if (ev.stream === "stderr" && ev.text.trim()) {
+          appendCliLog(nodeId, "parsed", `[stderr] ${ev.text}`);
+        }
+      }
     } else if (ev.type === "step_done") {
-      const nodeId = `${taskId}_step_${ev.stepIndex}`;
+      const nodeId = resolveStepNodeId(taskId, ev.stepIndex);
       const durText = `${(ev.latencyMs / 1000).toFixed(1)}s`;
       updateTask(taskId, (t) => ({
         ...t,
@@ -1244,7 +2254,7 @@ export function AgentGridStudio({
         }),
       }));
     } else if (ev.type === "step_stopped") {
-      const nodeId = `${taskId}_step_${ev.stepIndex}`;
+      const nodeId = resolveStepNodeId(taskId, ev.stepIndex);
       const durText = `${(ev.latencyMs / 1000).toFixed(1)}s`;
       updateTask(taskId, (t) => ({
         ...t,
@@ -1275,7 +2285,7 @@ export function AgentGridStudio({
         ],
       }));
     } else if (ev.type === "step_error") {
-      const nodeId = `${taskId}_step_${ev.stepIndex}`;
+      const nodeId = resolveStepNodeId(taskId, ev.stepIndex);
       const durText = `${(ev.latencyMs / 1000).toFixed(1)}s`;
       updateTask(taskId, (t) => ({
         ...t,
@@ -1303,7 +2313,7 @@ export function AgentGridStudio({
         ],
       }));
     } else if (ev.type === "evaluation_recorded") {
-      const nodeId = `${taskId}_step_${ev.stepIndex}`;
+      const nodeId = resolveStepNodeId(taskId, ev.stepIndex);
       updateTask(taskId, (t) => ({
         ...t,
         nodes: t.nodes.map((n) =>
@@ -1322,6 +2332,8 @@ export function AgentGridStudio({
       }));
       void loadMeta().catch(() => undefined);
     } else if (ev.type === "orchestration_done") {
+      setLiveStatusHint(null);
+      managerPlanStartedAtRef.current = null;
       updateTask(taskId, (t) => ({
         ...t,
         status:
@@ -1329,7 +2341,15 @@ export function AgentGridStudio({
         updatedAt: nowShort(),
         nodes: t.nodes.map((n) =>
           n.status === "running" || n.status === "waiting"
-            ? { ...n, status: ev.status === "stopped" ? "stopped" : "done" }
+            ? {
+                ...n,
+                status:
+                  ev.status === "stopped"
+                    ? "stopped"
+                    : ev.status === "failed"
+                      ? "error"
+                      : "done",
+              }
             : n,
         ),
         chatMessages:
@@ -1394,6 +2414,7 @@ export function AgentGridStudio({
     if (!message) return;
 
     const priorSteps = collectPriorSteps(activeTask);
+    const existingAgents = collectExistingGridAgents(activeTask);
     const originalTask = activeTask.plan?.task || activeTask.subtitle || message;
 
     // Eğer şu an çalışıyorsa önce mevcut akışı iptal et
@@ -1409,6 +2430,7 @@ export function AgentGridStudio({
     setError(null);
     setChatInput("");
     setRunningTaskId(taskId);
+    managerPlanStartedAtRef.current = Date.now();
     const tShort = nowShort();
     updateTask(taskId, (t) => ({
       ...t,
@@ -1419,24 +2441,36 @@ export function AgentGridStudio({
         { sender: "Kullanıcı (Müdahale)", role: "user", time: tShort, text: message },
       ],
     }));
+    setManagerNodePlanning(
+      taskId,
+      "Yönetici Ajan müdahalenizi değerlendiriyor ve planı güncelliyor...",
+      message,
+    );
 
     const controller = new AbortController();
     abortRef.current = controller;
 
     try {
-      await interveneOrchestration(
-        {
-          originalTask,
-          intervention: message,
-          priorSteps,
-          workspaceDir: workspaceDir.trim() || undefined,
-          presetId: activeTask.presetId || null,
-          projectId: activeTask.projectId ?? null,
-          ragEnabled,
-          ...managerRequestFromKey(activeTask.orchestratorModelKey),
-        },
-        (ev) => handleOrchestrationEvent(taskId, ev),
-        controller.signal,
+      await streamWithAutoReconnect(
+        taskId,
+        () =>
+          interveneOrchestration(
+            {
+              studioSessionId: taskId,
+              originalTask,
+              intervention: message,
+              priorSteps,
+              existingAgents,
+              workspaceDir: workspaceDir.trim() || undefined,
+              presetId: activeTask.presetId || null,
+              projectId: activeTask.projectId ?? null,
+              ragEnabled,
+              ...managerRequestFromKey(activeTask.orchestratorModelKey),
+            },
+            (ev) => handleOrchestrationEvent(taskId, ev),
+            controller.signal,
+          ),
+        controller,
       );
     } catch (err) {
       if (!controller.signal.aborted) {
@@ -1445,24 +2479,238 @@ export function AgentGridStudio({
         updateTask(taskId, (t) => ({
           ...t,
           status: "error",
-          nodes: t.nodes.map((n) => (n.status === "running" ? { ...n, status: "error" } : n)),
+          nodes: t.nodes.map((n) =>
+            n.status === "running" || n.status === "waiting" ? { ...n, status: "error" } : n,
+          ),
         }));
       }
     } finally {
       abortRef.current = null;
       activeRunIdRef.current = null;
+      managerPlanStartedAtRef.current = null;
+      setLiveStatusHint(null);
       setActiveRunId(null);
       setRunningTaskId(null);
       await loadMeta().catch(() => undefined);
     }
   }
 
+  async function streamWithAutoReconnect(
+    taskId: string,
+    starter: () => Promise<void>,
+    controller: AbortController,
+  ): Promise<void> {
+    try {
+      await starter();
+      return;
+    } catch (firstErr) {
+      if (controller.signal.aborted) {
+        throw firstErr;
+      }
+      const backoffs = [800, 1600, 3000, 5000];
+      let lastErr: unknown = firstErr;
+      for (let i = 0; i < backoffs.length; i++) {
+        if (controller.signal.aborted) return;
+        await new Promise((r) => window.setTimeout(r, backoffs[i]));
+        if (controller.signal.aborted) return;
+        try {
+          const cursor = runCursorRef.current[taskId];
+          const runId = activeRunIdRef.current ?? cursor?.runId ?? null;
+          const afterSeq = cursor && (!runId || cursor.runId === runId) ? cursor.lastSeq : 0;
+          await attachStudioSessionStream(
+            taskId,
+            { afterSeq, runId },
+            (ev) => handleOrchestrationEvent(taskId, ev),
+            controller.signal,
+          );
+          return;
+        } catch (retryErr) {
+          lastErr = retryErr;
+        }
+      }
+      throw lastErr;
+    }
+  }
+
+  function cleanupOrphanedRunningSteps(taskId: string): void {
+    const target = tasksRef.current.find((t) => t.id === taskId);
+    if (!target) return;
+    const hasOrphan =
+      target.status === "running" ||
+      target.nodes.some(
+        (n) =>
+          n.status === "running" ||
+          n.status === "waiting" ||
+          n.steps.some((st) => st.status === "running" || st.status === "waiting"),
+      );
+    if (!hasOrphan) return;
+
+    updateTask(taskId, (t) => ({
+      ...t,
+      status: t.status === "running" ? "stopped" : t.status,
+      nodes: t.nodes.map((n) => ({
+        ...n,
+        status: n.status === "running" || n.status === "waiting" ? "stopped" : n.status,
+        steps: n.steps.map((st) =>
+          st.status === "running" || st.status === "waiting"
+            ? { ...st, status: "stopped" as NodeStatus }
+            : st,
+        ),
+      })),
+    }));
+    pushToast(
+      "info",
+      "Önceki akış uygulama yeniden başladığı için kesildi; askıda kalan adımlar durduruldu olarak işaretlendi.",
+    );
+  }
+
+  async function reattachSessionRun(taskId: string): Promise<void> {
+    if (abortRef.current) return;
+    try {
+      const res = await fetchStudioSessionActiveRun(taskId);
+      const run = res.run;
+      if (!run) {
+        cleanupOrphanedRunningSteps(taskId);
+        return;
+      }
+      const saved = runCursorRef.current[taskId];
+      const sameRun = saved && saved.runId === run.runId;
+      const afterSeq = sameRun ? saved.lastSeq : 0;
+      if (run.status !== "running" && run.lastSeq <= afterSeq) {
+        cleanupOrphanedRunningSteps(taskId);
+        return;
+      }
+
+      const snapshotTask = tasksRef.current.find((t) => t.id === taskId);
+      if (snapshotTask) {
+        const rebuilt = new Map<number, string>();
+        for (const n of snapshotTask.nodes) {
+          if (typeof n.stepIndex === "number" && n.stepIndex >= 0) {
+            rebuilt.set(n.stepIndex, n.id);
+          }
+        }
+        stepNodeMapRef.current = rebuilt;
+      }
+
+      activeRunIdRef.current = run.runId;
+      setActiveRunId(run.runId);
+      if (run.status === "running") {
+        setRunningTaskId(taskId);
+        updateTask(taskId, (t) => ({ ...t, status: "running" }));
+        pushToast("info", "Arka plandaki canlı akışa yeniden bağlanıldı.");
+      }
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+      try {
+        await streamWithAutoReconnect(
+          taskId,
+          () =>
+            attachStudioSessionStream(
+              taskId,
+              { afterSeq, runId: run.runId },
+              (ev) => handleOrchestrationEvent(taskId, ev),
+              controller.signal,
+            ),
+          controller,
+        );
+      } finally {
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
+        activeRunIdRef.current = null;
+        setActiveRunId(null);
+        setRunningTaskId(null);
+        await loadMeta().catch(() => undefined);
+      }
+    } catch {
+      // arka planda aktif çalışma yoksa sessizce geç
+    }
+  }
+
+  reattachSessionRunRef.current = reattachSessionRun;
+
+  function openManagedNewSession(opts: {
+    title: string;
+    initialTask: string;
+    autoStart: boolean;
+    contextSummary?: string;
+  }) {
+    const base = createBlankTask(tasksRef.current.length + 1, readySummary);
+    const next: StudioTask = {
+      ...base,
+      workspaceDir: null,
+      title: opts.title || "Yeni sohbet",
+      subtitle: opts.initialTask ? opts.initialTask.slice(0, 56) : base.subtitle,
+      chatMessages: [
+        ...base.chatMessages,
+        ...(opts.contextSummary
+          ? [
+              {
+                sender: "Yönetici Ajan (Aktarılan Bağlam)",
+                role: "agent" as const,
+                time: nowShort(),
+                text: opts.contextSummary,
+              },
+            ]
+          : []),
+      ],
+    };
+    setTasks((prev) => [next, ...prev]);
+    setActiveTaskId(next.id);
+    onWorkspaceChange("");
+    onChangeSecondaryView(null);
+    setShowChatPanel(true);
+
+    const promptToRun = opts.contextSummary
+      ? `[Önceki Oturumdan Aktarılan Bağlam]:\n${opts.contextSummary}\n\n[Görev]:\n${opts.initialTask}`
+      : opts.initialTask;
+
+    if (opts.autoStart && opts.initialTask.trim()) {
+      setPendingAutoStart({ taskId: next.id, prompt: promptToRun });
+      pushToast("success", `Yeni sohbet açıldı ve görev başlatılıyor: "${next.title}"`);
+    } else {
+      if (opts.initialTask) {
+        setChatInput(opts.initialTask);
+      }
+      pushToast("success", `Yeni sohbet penceresi açıldı: "${next.title}"`);
+      window.setTimeout(() => chatInputRef.current?.focus(), 60);
+    }
+  }
+
+  useEffect(() => {
+    if (!pendingAutoStart) return;
+    if (runningTaskId) return;
+    if (activeTaskId !== pendingAutoStart.taskId) return;
+    const queued = pendingAutoStart;
+    setPendingAutoStart(null);
+    void runActiveTask(queued.prompt);
+  }, [pendingAutoStart, runningTaskId, activeTaskId]);
+
   async function runActiveTask(promptOverride?: string) {
     if (!activeTask) return;
     const text = (promptOverride ?? chatInput).trim();
 
-    // Çalışırken mesaj gönderildiyse veya durdurulmuş bir görevde yeni yönlendirme yazıldıysa yönetici müdahale akışını kullan
+    // Çalışırken mesaj gönderildiyse mevcut tüm ajanları zorla öldürmeden canlı Yönetici Ajan'a ilet
     if (runningTaskId === activeTask.id && text) {
+      const liveRunId = activeRunIdRef.current;
+      if (liveRunId) {
+        setChatInput("");
+        const tShort = nowShort();
+        updateTask(activeTask.id, (t) => ({
+          ...t,
+          chatMessages: [
+            ...t.chatMessages,
+            { sender: "Kullanıcı (Canlı)", role: "user", time: tShort, text },
+          ],
+        }));
+        try {
+          await sendActiveRunMessage(liveRunId, text);
+          return;
+        } catch {
+          // Aktif koşu tam o anda kapandıysa müdahale akışına düş
+        }
+      }
       await handleUserIntervention(text);
       return;
     }
@@ -1478,8 +2726,14 @@ export function AgentGridStudio({
     }
 
     const taskId = activeTask.id;
+    const existingAgents = collectExistingGridAgents(activeTask);
+    const hasExistingWorkers = existingAgents.length > 0;
     const explicitPlan =
-      !text && activeTask.plan ? activeTask.plan : text && activeTask.plan?.task === text ? activeTask.plan : undefined;
+      !text && activeTask.plan
+        ? activeTask.plan
+        : text && !hasExistingWorkers && activeTask.plan?.task === text
+          ? activeTask.plan
+          : undefined;
 
     if (!explicitPlan && !text) {
       setError("Çalıştırmak için Görev Sohbeti alanına bir talimat yazın.");
@@ -1488,6 +2742,7 @@ export function AgentGridStudio({
 
     setError(null);
     setRunningTaskId(taskId);
+    managerPlanStartedAtRef.current = Date.now();
     const tShort = nowShort();
 
     if (text) {
@@ -1506,29 +2761,45 @@ export function AgentGridStudio({
     } else {
       updateTask(taskId, (t) => ({ ...t, status: "running", updatedAt: tShort }));
     }
+    setManagerNodePlanning(
+      taskId,
+      hasExistingWorkers
+        ? `Yönetici Ajan isteği analiz ediyor (${existingAgents.length} mevcut ajan değerlendiriliyor)...`
+        : "Yönetici Ajan görevi analiz ediyor ve çalışma planını oluşturuyor...",
+      text || undefined,
+    );
 
     const controller = new AbortController();
     abortRef.current = controller;
 
     try {
-      await executePlan(
-        explicitPlan
-          ? {
-              plan: explicitPlan,
-              workspaceDir: workspaceDir.trim() || undefined,
-              projectId: activeTask.projectId ?? null,
-              ragEnabled,
-            }
-          : {
-              task: text,
-              workspaceDir: workspaceDir.trim() || undefined,
-              presetId: activeTask.presetId || null,
-              projectId: activeTask.projectId ?? null,
-              ragEnabled,
-              ...managerRequestFromKey(activeTask.orchestratorModelKey),
-            },
-        (ev) => handleOrchestrationEvent(taskId, ev),
-        controller.signal,
+      await streamWithAutoReconnect(
+        taskId,
+        () =>
+          executePlan(
+            explicitPlan
+              ? {
+                  studioSessionId: taskId,
+                  plan: explicitPlan,
+                  existingAgents: hasExistingWorkers ? existingAgents : undefined,
+                  workspaceDir: workspaceDir.trim() || undefined,
+                  projectId: activeTask.projectId ?? null,
+                  ragEnabled,
+                }
+              : {
+                  studioSessionId: taskId,
+                  task: text,
+                  existingAgents: hasExistingWorkers ? existingAgents : undefined,
+                  workspaceDir: workspaceDir.trim() || undefined,
+                  presetId: activeTask.presetId || null,
+                  projectId: activeTask.projectId ?? null,
+                  ragEnabled,
+                  ...managerRequestFromKey(activeTask.orchestratorModelKey),
+                },
+            (ev) => handleOrchestrationEvent(taskId, ev),
+            controller.signal,
+          ),
+        controller,
       );
     } catch (err) {
       if (!controller.signal.aborted) {
@@ -1537,12 +2808,16 @@ export function AgentGridStudio({
         updateTask(taskId, (t) => ({
           ...t,
           status: "error",
-          nodes: t.nodes.map((n) => (n.status === "running" ? { ...n, status: "error" } : n)),
+          nodes: t.nodes.map((n) =>
+            n.status === "running" || n.status === "waiting" ? { ...n, status: "error" } : n,
+          ),
         }));
       }
     } finally {
       abortRef.current = null;
       activeRunIdRef.current = null;
+      managerPlanStartedAtRef.current = null;
+      setLiveStatusHint(null);
       setActiveRunId(null);
       setRunningTaskId(null);
       await loadMeta().catch(() => undefined);
@@ -1751,12 +3026,15 @@ export function AgentGridStudio({
     try {
       await runSingleNode(
         {
+          nodeId: node.id,
           nodeName: node.name,
           role: node.role,
           systemPrompt: node.systemPrompt,
           agentId: node.agentId ?? null,
-          providerId: wantsAuto ? null : (matchedOpt?.providerId ?? null),
+          providerId: wantsAuto ? null : (matchedOpt?.providerId ?? node.providerId ?? null),
           model: wantsAuto ? "auto" : (matchedOpt?.model ?? node.model),
+          externalSessionId: node.externalSessionId ?? null,
+          conversationHistory: extractConversationHistory(node),
           prompt: promptText,
           upstreamOutputs,
           workspaceDir: workspaceDir.trim() || undefined,
@@ -1768,7 +3046,22 @@ export function AgentGridStudio({
             updateTask(taskId, (t) => ({
               ...t,
               nodes: t.nodes.map((n) =>
-                n.id === nodeId ? { ...n, model: ev.resolvedModel } : n,
+                n.id === nodeId
+                  ? { ...n, model: ev.resolvedModel, turnCount: (n.turnCount ?? 1) + (n.messages.some((m) => m.type === "output" && m.text.trim()) ? 1 : 0) }
+                  : n,
+              ),
+            }));
+          } else if (ev.type === "session") {
+            updateTask(taskId, (t) => ({
+              ...t,
+              nodes: t.nodes.map((n) =>
+                n.id === nodeId
+                  ? {
+                      ...n,
+                      externalSessionId: ev.sessionId,
+                      jsonOutput: { ...n.jsonOutput, externalSessionId: ev.sessionId },
+                    }
+                  : n,
               ),
             }));
           } else if (ev.type === "delta") {
@@ -1882,8 +3175,9 @@ export function AgentGridStudio({
 
   async function handleCreateProject() {
     const name = newProjectName.trim();
-    if (!name) return;
+    if (!name || creatingProjectBusy) return;
     setError(null);
+    setCreatingProjectBusy(true);
     try {
       const res = await createProject({
         name,
@@ -1896,8 +3190,11 @@ export function AgentGridStudio({
       if (activeTask && !activeTask.projectId) {
         updateTask(activeTask.id, (t) => ({ ...t, projectId: res.project.id }));
       }
+      pushToast("success", `"${res.project.name}" projesi oluşturuldu.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Proje oluşturulamadı.");
+    } finally {
+      setCreatingProjectBusy(false);
     }
   }
 
@@ -2064,13 +3361,35 @@ export function AgentGridStudio({
     }
   }
 
+  function handleSidebarResizePointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    e.preventDefault();
+    setIsResizingSidebar(true);
+
+    const onMove = (ev: PointerEvent) => {
+      const maxW = Math.min(MAX_SIDEBAR_WIDTH, Math.floor(window.innerWidth * 0.45));
+      const nextW = Math.min(maxW, Math.max(MIN_SIDEBAR_WIDTH, Math.round(ev.clientX)));
+      setSidebarWidth(nextW);
+    };
+
+    const onUp = () => {
+      setIsResizingSidebar(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
+
   function handleChatResizePointerDown(e: React.PointerEvent<HTMLDivElement>) {
     e.preventDefault();
     setIsResizingChat(true);
 
     const onMove = (ev: PointerEvent) => {
       const maxW = Math.min(680, Math.floor(window.innerWidth * 0.55));
-      const nextW = Math.min(maxW, Math.max(280, Math.round(window.innerWidth - ev.clientX)));
+      const nextW = Math.min(maxW, Math.max(320, Math.round(window.innerWidth - ev.clientX)));
       setChatPanelWidth(nextW);
     };
 
@@ -2240,25 +3559,6 @@ export function AgentGridStudio({
     }
   }
 
-  async function saveProfileEdit(profile: CapabilityProfile) {
-    const parsedScore = Number(scoreDraft);
-    try {
-      await updateCapability({
-        targetType: profile.targetType,
-        targetId: profile.targetId,
-        model: profile.model,
-        label: profile.label,
-        domain: profile.domain,
-        score: Number.isFinite(parsedScore) ? parsedScore : profile.score,
-        managerNotes: noteDraft,
-      });
-      setEditingProfileId(null);
-      await loadMeta();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Profil güncellenemedi.");
-    }
-  }
-
   const filteredTasks = tasks.filter(
     (t) =>
       t.title.toLowerCase().includes(searchQuery.toLowerCase().trim()) ||
@@ -2307,7 +3607,7 @@ export function AgentGridStudio({
 
   return (
     <div
-      className={`studio-root${isResizing ? " is-resizing" : ""}${isResizingChat ? " is-resizing-x" : ""}`}
+      className={`studio-root${isResizing ? " is-resizing" : ""}${isResizingChat || isResizingSidebar ? " is-resizing-x" : ""}`}
     >
       {/* TOP GLOBAL BAR */}
       <header className="studio-topbar">
@@ -2431,7 +3731,8 @@ export function AgentGridStudio({
       <div className="studio-body">
         {/* LEFT TASKS / CHATS SIDEBAR */}
         {sidebarOpen && (
-          <aside className="tasks-sidebar">
+          <>
+            <aside className="tasks-sidebar" style={{ width: sidebarWidth }}>
             <div className="sidebar-top">
               <button
                 type="button"
@@ -2476,41 +3777,48 @@ export function AgentGridStudio({
             {creatingProject && (
               <div className="project-create-box">
                 <input
-                  className="task-search"
+                  className="project-create-input"
+                  autoFocus
                   value={newProjectName}
+                  disabled={creatingProjectBusy}
                   onChange={(e) => setNewProjectName(e.target.value)}
                   placeholder="Proje adı (örn. Ödeme API)..."
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") void handleCreateProject();
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleCreateProject();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      setCreatingProject(false);
+                    }
                   }}
                 />
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                  <div style={{ display: "flex", gap: 5 }}>
+                <div className="project-create-footer">
+                  <div className="project-color-list" role="radiogroup" aria-label="Proje rengi">
                     {PROJECT_COLORS.map((c) => (
                       <button
                         key={c}
                         type="button"
+                        role="radio"
+                        aria-checked={newProjectColor === c}
                         aria-label={`Renk ${c}`}
+                        className={
+                          newProjectColor === c
+                            ? "project-color-swatch active"
+                            : "project-color-swatch"
+                        }
                         onClick={() => setNewProjectColor(c)}
-                        style={{
-                          width: 16,
-                          height: 16,
-                          borderRadius: 4,
-                          border: newProjectColor === c ? "2px solid #ffffff" : "1px solid #334155",
-                          background: c,
-                          cursor: "pointer",
-                        }}
+                        style={{ background: c }}
                       />
                     ))}
                   </div>
                   <button
                     type="button"
-                    className="studio-btn primary"
-                    style={{ padding: "3px 9px", fontSize: 11 }}
-                    disabled={!newProjectName.trim()}
+                    className="studio-btn primary project-create-submit"
+                    disabled={!newProjectName.trim() || creatingProjectBusy}
                     onClick={() => void handleCreateProject()}
                   >
-                    Oluştur
+                    {creatingProjectBusy ? "Oluşturuluyor..." : "Oluştur"}
                   </button>
                 </div>
               </div>
@@ -2752,98 +4060,27 @@ export function AgentGridStudio({
                 <span>{backendHealthy ? "Motor Hazır" : "Bağlanıyor"}</span>
               </span>
             </div>
-          </aside>
+            </aside>
+            <div
+              className={isResizingSidebar ? "sidebar-resize-handle resizing" : "sidebar-resize-handle"}
+              title="Sol menü genişliğini ayarlamak için sürükleyin (çift tıkla: varsayılan)"
+              onPointerDown={handleSidebarResizePointerDown}
+              onDoubleClick={() => setSidebarWidth(DEFAULT_SIDEBAR_WIDTH)}
+            >
+              <div className="sidebar-resize-pill" />
+            </div>
+          </>
         )}
 
         {/* RIGHT WORKSPACE */}
         {secondaryView === "memory" ? (
           <div className="secondary-panel-wrap">
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
-              <div>
-                <h2 style={{ margin: 0, fontSize: 16 }}>Yetenek &amp; Performans Belleği</h2>
-                <p className="small muted" style={{ margin: "4px 0 0" }}>
-                  Yönetici ajanların zamanla ölçüp güncellediği kanal/ajan/model başarı profilleri.
-                </p>
-              </div>
-              <button type="button" className="studio-btn" onClick={() => onChangeSecondaryView(null)}>
-                ← Tuvale Dön
-              </button>
-            </div>
-
-            {profiles.length === 0 ? (
-              <p className="small muted">Henüz kayıtlı profil yok. Bir görev çalıştırdığınızda otomatik oluşur.</p>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {profiles.map((profile) => {
-                  const editing = editingProfileId === profile.id;
-                  return (
-                    <div key={profile.id} className="step-row-card">
-                      <div style={{ flex: 1 }}>
-                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                          <strong>{profile.label}</strong>
-                          <span className="pill-tag">{domainLabels[profile.domain] ?? profile.domain}</span>
-                          <span className="status-pill ready">Skor: {Math.round(profile.score * 100)}%</span>
-                        </div>
-                        <div className="small muted" style={{ marginTop: 4 }}>
-                          Başarılı: {profile.successCount} · Hata: {profile.failureCount} · Ort. süre:{" "}
-                          {(profile.avgLatencyMs / 1000).toFixed(1)}s · 👍 {profile.userThumbsUp} / 👎{" "}
-                          {profile.userThumbsDown}
-                        </div>
-                        {editing ? (
-                          <div className="override-box" style={{ marginTop: 8 }}>
-                            <input
-                              className="studio-select"
-                              style={{ width: 90 }}
-                              value={scoreDraft}
-                              onChange={(e) => setScoreDraft(e.target.value)}
-                            />
-                            <input
-                              className="chat-composer-input"
-                              value={noteDraft}
-                              onChange={(e) => setNoteDraft(e.target.value)}
-                              placeholder="Yönetici gözlem notu"
-                            />
-                            <button
-                              type="button"
-                              className="studio-btn primary"
-                              onClick={() => void saveProfileEdit(profile)}
-                            >
-                              Kaydet
-                            </button>
-                            <button
-                              type="button"
-                              className="studio-btn"
-                              onClick={() => setEditingProfileId(null)}
-                            >
-                              İptal
-                            </button>
-                          </div>
-                        ) : (
-                          profile.managerNotes && (
-                            <div className="small" style={{ marginTop: 4, color: "#cbd5e1" }}>
-                              Not: {profile.managerNotes}
-                            </div>
-                          )
-                        )}
-                      </div>
-                      {!editing && (
-                        <button
-                          type="button"
-                          className="studio-btn"
-                          onClick={() => {
-                            setEditingProfileId(profile.id);
-                            setNoteDraft(profile.managerNotes);
-                            setScoreDraft(String(profile.score));
-                          }}
-                        >
-                          Düzenle
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+            <MemoryPanel
+              profiles={profiles}
+              domainLabels={domainLabels}
+              onRefresh={loadMeta}
+              onBackToCanvas={() => onChangeSecondaryView(null)}
+            />
           </div>
         ) : secondaryView ? (
           <div className="secondary-panel-wrap">{renderSecondaryPanel()}</div>
@@ -3051,6 +4288,8 @@ export function AgentGridStudio({
                             <span className="node-open-hint open">Sohbet →</span>
                           ) : (
                             <span className="node-counts">
+                              {node.externalSessionId ? "● Oturum · " : ""}
+                              {(node.turnCount ?? 1) > 1 ? `Tur #${node.turnCount} · ` : ""}
                               {node.messages.length} mesaj · {node.steps.length} adım
                             </span>
                           )}
@@ -3227,7 +4466,7 @@ export function AgentGridStudio({
                         )}
                       </div>
                       <div className="subtab-group">
-                        {(["messages", "details", "steps", "json"] as const).map((sub) => (
+                        {(["messages", "details", "steps", "cli", "json"] as const).map((sub) => (
                           <button
                             key={sub}
                             type="button"
@@ -3242,7 +4481,9 @@ export function AgentGridStudio({
                                 ? "Ayarlar"
                                 : sub === "steps"
                                   ? `Adımlar (${activeNode.steps.length})`
-                                  : "Ham Veri"}
+                                  : sub === "cli"
+                                    ? "Canlı CLI"
+                                    : "Ham Veri"}
                           </button>
                         ))}
                       </div>
@@ -3708,6 +4949,48 @@ export function AgentGridStudio({
                             Bu ajan için henüz işlem adımı kaydedilmedi.
                           </div>
                         )
+                      ) : activeTask.detailSubTab === "cli" ? (
+                        (() => {
+                          void cliLogTick;
+                          const entry = cliLogsByNodeRef.current.get(activeNode.id) ?? { parsed: "", raw: "" };
+                          const text = cliRawMode ? entry.raw : entry.parsed;
+                          return (
+                            <div className="json-box-wrap">
+                              <div style={{ display: "flex", gap: 6, justifyContent: "flex-end", marginBottom: 6 }}>
+                                <button
+                                  type="button"
+                                  className="studio-btn"
+                                  onClick={() => setCliRawMode((v) => !v)}
+                                >
+                                  {cliRawMode ? "Görünüm: Ham (Raw)" : "Görünüm: Okunabilir"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="studio-btn"
+                                  onClick={() => {
+                                    cliLogsByNodeRef.current.delete(activeNode.id);
+                                    setCliLogTick((v) => v + 1);
+                                  }}
+                                >
+                                  Temizle
+                                </button>
+                                <button
+                                  type="button"
+                                  className="studio-btn"
+                                  onClick={() => void copyText(`cli-${activeNode.id}`, text)}
+                                >
+                                  {copiedKey === `cli-${activeNode.id}` ? "Kopyalandı ✓" : "Kopyala"}
+                                </button>
+                              </div>
+                              <pre className="json-box" style={{ maxHeight: 340, overflow: "auto", whiteSpace: "pre-wrap" }}>
+                                {text ||
+                                  (activeNode.status === "running"
+                                    ? "CLI çıktısı bekleniyor..."
+                                    : "Bu ajan için henüz canlı CLI çıktısı kaydedilmedi.")}
+                              </pre>
+                            </div>
+                          );
+                        })()
                       ) : (
                         <div className="json-box-wrap">
                           <button
@@ -3746,34 +5029,20 @@ export function AgentGridStudio({
                 className={isResizingChat ? "chat-resize-handle resizing" : "chat-resize-handle"}
                 title="Sohbet paneli genişliğini ayarlamak için sürükleyin (çift tıkla: varsayılan)"
                 onPointerDown={handleChatResizePointerDown}
-                onDoubleClick={() => setChatPanelWidth(390)}
+                onDoubleClick={() => setChatPanelWidth(420)}
               >
                 <div className="chat-resize-pill" />
               </div>
               <aside className="task-chat-panel" style={{ width: chatPanelWidth }}>
               <div className="task-chat-panel-head">
-                <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                  <strong className="small">💬 Görev Sohbeti</strong>
+                <div className="task-chat-head-title">
+                  <strong className="task-chat-title">💬 Görev Sohbeti</strong>
                   <span className="pill-tag">{activeTask.chatMessages.length}</span>
-                  <button
-                    type="button"
-                    className="studio-btn"
-                    style={{ fontSize: 10, padding: "2px 6px" }}
-                    title="Sohbeti ve ajan çıktılarını Markdown (.md) olarak dışa aktar"
-                    onClick={() => void handleExportActiveTask()}
-                  >
-                    ↓ MD
-                  </button>
-                  {exportNotice && (
-                    <span className="small" style={{ color: "#34d399", fontSize: 10 }}>
-                      {exportNotice}
-                    </span>
-                  )}
                   {activeProject && (
                     <button
                       type="button"
-                      className="project-flag-badge"
-                      title="Proje karar hafızasını aç"
+                      className="project-flag-badge task-chat-project-badge"
+                      title={`Proje karar hafızasını aç: ${activeProject.name}`}
                       onClick={() => void openProjectDecisions(activeProject)}
                       style={{ borderColor: activeProject.color }}
                     >
@@ -3781,23 +5050,34 @@ export function AgentGridStudio({
                     </button>
                   )}
                 </div>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  title="Paneli Gizle"
-                  onClick={() => setShowChatPanel(false)}
-                >
-                  ×
-                </button>
+                <div className="task-chat-head-actions">
+                  <button
+                    type="button"
+                    className="studio-btn chat-head-btn"
+                    title="Sohbeti ve ajan çıktılarını Markdown (.md) olarak dışa aktar"
+                    onClick={() => void handleExportActiveTask()}
+                  >
+                    ↓ MD
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn chat-head-close"
+                    title="Paneli Gizle"
+                    onClick={() => setShowChatPanel(false)}
+                  >
+                    ×
+                  </button>
+                </div>
               </div>
+              {exportNotice && <div className="chat-export-banner">{exportNotice}</div>}
 
               <div className="task-chat-messages">
                 {activeTask.chatMessages.map((m, idx) => (
                   <div key={idx} className={`chat-row ${m.role}`}>
                     <div className={`chat-bubble ${m.role}`}>
                       <div className="chat-bubble-meta">
-                        <strong>{m.sender}</strong>
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <strong className="chat-bubble-sender">{m.sender}</strong>
+                        <span className="chat-bubble-meta-right">
                           <span>{m.time}</span>
                           {m.text && (
                             <button
@@ -3811,7 +5091,7 @@ export function AgentGridStudio({
                           )}
                         </span>
                       </div>
-                      <div style={{ whiteSpace: "pre-wrap" }}>{m.text}</div>
+                      <div className="chat-bubble-body">{m.text}</div>
                       {m.sources && m.sources.length > 0 && (
                         <div className="rag-source-list">
                           {m.sources
@@ -3847,8 +5127,118 @@ export function AgentGridStudio({
                   </div>
                 )}
 
+                {runningTaskId === activeTask.id && (
+                  <div className="chat-row agent">
+                    <div
+                      className="chat-bubble agent"
+                      style={{
+                        borderColor: "rgba(245, 158, 11, 0.45)",
+                        background: "rgba(245, 158, 11, 0.08)",
+                      }}
+                    >
+                      <div className="chat-bubble-meta">
+                        <strong className="chat-bubble-sender" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <span className="status-dot running" />
+                          {activeTask.nodes.find((n) => n.status === "running")?.name ?? "Yönetici Ajan"}
+                        </strong>
+                        <span className="chat-bubble-meta-right">
+                          <span style={{ color: "#fbbf24" }}>Çalışıyor…</span>
+                        </span>
+                      </div>
+                      <div className="chat-bubble-body">
+                        {liveStatusHint ??
+                          (() => {
+                            const activeNames = activeTask.nodes
+                              .filter((n) => n.status === "running" || n.status === "waiting")
+                              .map((n) => n.name);
+                            return activeNames.length > 0
+                              ? `${activeNames.join(", ")} üzerinde işlem sürüyor...`
+                              : "Yönetici Ajan görevi işliyor...";
+                          })()}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 <div ref={chatMessagesEndRef} />
               </div>
+
+              {pendingManagerApprovals
+                .filter((item) => item.taskId === activeTask.id)
+                .map((item) => (
+                  <div
+                    key={item.approvalId}
+                    className="manager-approval-card"
+                    style={{
+                      margin: "0 12px 10px",
+                      padding: "10px 12px",
+                      borderRadius: 10,
+                      border: "1px solid rgba(245, 158, 11, 0.45)",
+                      background: "rgba(245, 158, 11, 0.08)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <strong style={{ fontSize: 12.5 }}>
+                        ⏳{" "}
+                        {item.action.type === "open_new_chat"
+                          ? "Yönetici Ajan · Yeni Sohbet Açma Onayı"
+                          : `Yönetici Ajan · ${item.action.agentName} Talimat Değişikliği`}
+                      </strong>
+                    </div>
+                    <div className="muted small" style={{ lineHeight: 1.4 }}>
+                      {item.action.reason}
+                    </div>
+                    {item.action.type === "open_new_chat" ? (
+                      <div className="small">
+                        <strong>Başlık:</strong> {item.action.title}
+                        {item.action.initialMessage && (
+                          <div className="muted" style={{ marginTop: 4 }}>
+                            <strong>Başlangıç mesajı:</strong> {item.action.initialMessage}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div
+                        className="small"
+                        style={{
+                          maxHeight: 140,
+                          overflowY: "auto",
+                          padding: "6px 8px",
+                          borderRadius: 6,
+                          background: "rgba(0, 0, 0, 0.2)",
+                          whiteSpace: "pre-wrap",
+                          fontFamily: "inherit",
+                        }}
+                      >
+                        <div className="muted" style={{ marginBottom: 4 }}>
+                          Yeni talimat ({item.action.agentName}):
+                        </div>
+                        {item.action.newSystemPrompt}
+                      </div>
+                    )}
+                    <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                      <button
+                        type="button"
+                        className="studio-btn danger-btn"
+                        disabled={item.busy}
+                        onClick={() => void handleResolveManagerApproval(item.approvalId, false)}
+                      >
+                        Reddet
+                      </button>
+                      <button
+                        type="button"
+                        className="studio-btn primary"
+                        disabled={item.busy}
+                        onClick={() => void handleResolveManagerApproval(item.approvalId, true)}
+                      >
+                        {item.busy ? "İşleniyor…" : "Onayla"}
+                      </button>
+                    </div>
+                  </div>
+                ))}
 
               <form
                 className="task-chat-panel-composer"
@@ -3879,12 +5269,12 @@ export function AgentGridStudio({
                         : "Bu görevdeki ajanlara yeni talimat yazın..."
                   }
                 />
-                <div className="task-chat-panel-composer-row">
+                <div className="chat-composer-context">
                   <WorkspacePicker
                     compact
                     value={workspaceDir}
                     disabled={Boolean(runningTaskId)}
-                    onChange={onWorkspaceChange}
+                    onChange={handleWorkspaceDirChange}
                   />
                   <label className="rag-toggle" title="Yanıtları seçilen klasör ve kısa belleğe göre üret">
                     <input
@@ -3893,38 +5283,40 @@ export function AgentGridStudio({
                       disabled={Boolean(runningTaskId)}
                       onChange={(e) => setRagEnabled(e.target.checked)}
                     />
-                    Bu klasöre göre yanıtla
+                    <span>Bu klasöre göre yanıtla</span>
                   </label>
                 </div>
-                <div className="task-chat-panel-composer-row" style={{ justifyContent: "flex-end" }}>
+                <div className="chat-composer-actions">
                   <span className="composer-hint">Enter: gönder · Shift+Enter: satır</span>
-                  <button
-                    type="button"
-                    className="studio-btn"
-                    disabled={!chatInput.trim() || planning || Boolean(runningTaskId)}
-                    onClick={() => void planActiveTask(chatInput)}
-                  >
-                    {planning ? "Planlanıyor…" : "Planla"}
-                  </button>
-                  {runningTaskId === activeTask.id ? (
+                  <div className="chat-composer-buttons">
                     <button
-                      type="submit"
-                      className="studio-btn primary"
-                      disabled={!chatInput.trim()}
+                      type="button"
+                      className="studio-btn"
+                      disabled={!chatInput.trim() || planning || Boolean(runningTaskId)}
+                      onClick={() => void planActiveTask(chatInput)}
                     >
-                      Müdahale Et
+                      {planning ? "Planlanıyor…" : "Planla"}
                     </button>
-                  ) : (
-                    <button
-                      type="submit"
-                      className="studio-btn primary"
-                      disabled={(!chatInput.trim() && !activeTask.plan) || Boolean(runningTaskId)}
-                    >
-                      {activeTask.status === "stopped" && chatInput.trim()
-                        ? "Yöneticiyle Devam Et"
-                        : "Gönder & Çalıştır"}
-                    </button>
-                  )}
+                    {runningTaskId === activeTask.id ? (
+                      <button
+                        type="submit"
+                        className="studio-btn primary"
+                        disabled={!chatInput.trim()}
+                      >
+                        Müdahale Et
+                      </button>
+                    ) : (
+                      <button
+                        type="submit"
+                        className="studio-btn primary"
+                        disabled={(!chatInput.trim() && !activeTask.plan) || Boolean(runningTaskId)}
+                      >
+                        {activeTask.status === "stopped" && chatInput.trim()
+                          ? "Yöneticiyle Devam Et"
+                          : "Gönder & Çalıştır"}
+                      </button>
+                    )}
+                  </div>
                 </div>
               </form>
             </aside>
