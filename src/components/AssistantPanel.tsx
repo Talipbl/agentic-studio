@@ -295,6 +295,7 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
       const payload = isCli
         ? {
             content: text,
+            agentId: "builtin-asistan",
             cliToolId: chosen.providerId.slice(4),
             cliModel: chosen.model === "default" ? undefined : chosen.model,
             workspaceDir,
@@ -339,6 +340,12 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
             );
           } else if (event.type === "approval_required") {
             setPendingApproval(event);
+          } else if (event.type === "done" && event.message?.content) {
+            setBubbles((prev) =>
+              prev.map((b) =>
+                b.id === assistantBubbleId ? { ...b, text: event.message.content } : b,
+              ),
+            );
           } else if (event.type === "error") {
             setError(event.message);
           }

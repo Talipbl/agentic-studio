@@ -1071,3 +1071,116 @@ export function listUpcomingEvents(
     events: rows.map(toCalendarEvent),
   };
 }
+
+export function buildAssistantContextBlock(db: AppDatabase): string {
+  const notes = listNotes(db, undefined, 15);
+  const todos = listTodos(db, "open").slice(0, 20);
+  const recurring = listRecurringTasks(db).slice(0, 10);
+  const calendar = listUpcomingEvents(db, { days: 14, limit: 15 });
+
+  const sections: string[] = [
+    "### Kişisel Asistan Güncel Verileri",
+  ];
+
+  if (notes.length > 0) {
+    sections.push(
+      "**Kayıtlı Notlar:**\n" +
+        notes
+          .map((n) => `- [${n.title}] (${n.updatedAt})${n.tags.length ? ` #${n.tags.join(" #")}` : ""}: ${n.content}`)
+          .join("\n"),
+    );
+  } else {
+    sections.push("**Kayıtlı Notlar:** (Henüz not yok)");
+  }
+
+  if (todos.length > 0) {
+    sections.push(
+      "**Açık Yapılacaklar:**\n" +
+        todos
+          .map((t) => `- [ ] ${t.title} (id: ${t.id}, öncelik: ${t.priority}${t.dueAt ? `, tarih: ${t.dueAt}` : ""})${t.notes ? ` — ${t.notes}` : ""}`)
+          .join("\n"),
+    );
+  } else {
+    sections.push("**Açık Yapılacaklar:** (Açık görev yok)");
+  }
+
+  if (recurring.length > 0) {
+    sections.push(
+      "**Tekrarlayan Görevler:**\n" +
+        recurring
+          .map((r) => `- [${r.enabled ? "aktif" : "pasif"}] ${r.title} (${r.schedule} · ${r.timeOfDay})`)
+          .join("\n"),
+    );
+  }
+
+  if (!calendar.connected) {
+    sections.push("**Takvim:** Bağlı takvim yok.");
+  } else if (calendar.events.length === 0) {
+    sections.push("**Takvim (14 gün):** Yaklaşan etkinlik yok.");
+  } else {
+    sections.push(
+      "**Yaklaşan Takvim Etkinlikleri:**\n" +
+        calendar.events
+          .map((ev) => `- ${ev.startAt} · ${ev.title}${ev.location ? ` @ ${ev.location}` : ""} [${ev.sourceName}]`)
+          .join("\n"),
+    );
+  }
+
+  sections.push(
+    [
+      "### Kişisel Asistan Eylem Protokolü",
+      "Kullanıcı bir not kaydetmeni, yapılacak eklemeni/tamamlamanı veya tekrarlayan görev eklemeni isterse, yanıtının sonuna her eylem için ayrı bir ```assistant_action JSON bloğu ekle:",
+      '- Not kaydet: ```assistant_action\n{"tool":"save_note","args":{"title":"Başlık","content":"İçerik","tags":["etiket"]}}\n```',
+      '- Yapılacak ekle: ```assistant_action\n{"tool":"add_todo","args":{"title":"Görev","priority":"normal","dueAt":"YYYY-MM-DD"}}\n```',
+      '- Yapılacağı tamamla: ```assistant_action\n{"tool":"complete_todo","args":{"title":"Görev"}}\n```',
+      '- Tekrarlayan görev ekle: ```assistant_action\n{"tool":"manage_recurring","args":{"action":"add","title":"Görev","schedule":"daily","timeOfDay":"09:00"}}\n```',
+      "Yalnızca kullanıcı açıkça kaydetme/ekleme/tamamlama istediğinde bu blokları ekle. Hatırlama veya listeleme sorularında yukarıdaki verileri ve kısa bellek bağlamını kullanarak doğrudan yanıt ver.",
+    ].join("\n"),
+  );
+
+  return sections.join("\n\n");
+}
+
+export type ParsedAssistantAction = {
+  tool: "save_note" | "add_todo" | "complete_todo" | "manage_recurring";
+  args: Record<string, unknown>;
+};
+
+const ALLOWED_CLI_ACTIONS = new Set([
+  "save_note",
+  "add_todo",
+  "complete_todo",
+  "manage_recurring",
+]);
+
+export function parseAssistantActions(text: string): {
+  actions: ParsedAssistantAction[];
+  cleanedText: string;
+} {
+  const actions: ParsedAssistantAction[] = [];
+  const regex = /```assistant_action\s*([\s\S]*?)```/gi;
+  const cleanedText = text
+    .replace(regex, (_match, jsonBody: string) => {
+      try {
+        const parsed = JSON.parse(jsonBody.trim()) as { tool?: unknown; args?: unknown };
+        if (
+          typeof parsed.tool === "string" &&
+          ALLOWED_CLI_ACTIONS.has(parsed.tool) &&
+          parsed.args &&
+          typeof parsed.args === "object" &&
+          !Array.isArray(parsed.args)
+        ) {
+          actions.push({
+            tool: parsed.tool as ParsedAssistantAction["tool"],
+            args: parsed.args as Record<string, unknown>,
+          });
+        }
+      } catch {
+        // ignore malformed block
+      }
+      return "";
+    })
+    .trim();
+
+  return { actions, cleanedText };
+}

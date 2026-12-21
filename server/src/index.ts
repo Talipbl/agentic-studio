@@ -43,6 +43,7 @@ import {
   resolveApproval,
 } from "./approvals.ts";
 import {
+  buildAssistantContextBlock,
   checkDueRecurringTasks,
   createCalendarSource,
   createManualCalendarEvent,
@@ -59,6 +60,7 @@ import {
   listRecurringTasks,
   listTodos,
   listUpcomingEvents,
+  parseAssistantActions,
   runRecurringTaskNow,
   syncCalendarSource,
   toggleTodo,
@@ -1369,10 +1371,14 @@ app.post("/chats/:id/messages", async (c) => {
     }
     const cliModel =
       typeof body?.cliModel === "string" && body.cliModel.trim() ? body.cliModel.trim() : null;
+    const cliAgentId =
+      typeof body?.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : null;
+    const cliAgent = cliAgentId ? getAgent(db, cliAgentId) : null;
+    const isPersonalAssistant = cliAgent?.id === "builtin-asistan";
 
     const label = cliModel ? `${adapter.name} · ${cliModel}` : `${adapter.name} (oturumlu)`;
     appendMessage(db, chatId, "user", content, null);
-    touchChat(db, chatId, null, label, content, null);
+    touchChat(db, chatId, null, label, content, cliAgent?.id ?? null);
 
     const ragFields = readRagFields(body);
     const grounding = await buildGroundingContext(db, {
@@ -1381,7 +1387,28 @@ app.post("/chats/:id/messages", async (c) => {
       ragEnabled: ragFields.ragEnabled,
       ragIndexId: ragFields.ragIndexId,
     });
-    const cliPrompt = grounding.text ? `${grounding.text}\n\n---\n\n${content}` : content;
+
+    const promptParts: string[] = [];
+    if (cliAgent?.systemPrompt) {
+      promptParts.push(cliAgent.systemPrompt);
+    }
+    if (isPersonalAssistant) {
+      promptParts.push(buildAssistantContextBlock(db));
+    }
+    if (grounding.text) {
+      promptParts.push(grounding.text);
+    }
+    const priorMessages = listMessages(db, chatId).slice(-12, -1);
+    if (priorMessages.length > 0) {
+      promptParts.push(
+        "### Önceki Sohbet Mesajları\n" +
+          priorMessages
+            .map((m) => `${m.role === "user" ? "Kullanıcı" : "Asistan"}: ${m.content}`)
+            .join("\n"),
+      );
+    }
+    promptParts.push(`Kullanıcı: ${content}`);
+    const cliPrompt = promptParts.join("\n\n---\n\n");
 
     return streamSSE(c, async (stream) => {
       const send = (payload: Record<string, unknown>) =>
@@ -1404,14 +1431,33 @@ app.post("/chats/:id/messages", async (c) => {
           }
         }
 
-        const saved = appendMessage(db, chatId, "assistant", answer.trim() || "(Çıktı yok)", label);
-        touchChat(db, chatId, null, label, undefined, null);
-        if (answer.trim()) {
+        let finalAnswer = answer.trim();
+        if (isPersonalAssistant && finalAnswer) {
+          const parsed = parseAssistantActions(finalAnswer);
+          finalAnswer = parsed.cleanedText || finalAnswer;
+          for (let i = 0; i < parsed.actions.length; i++) {
+            const act = parsed.actions[i];
+            const callId = `cli_act_${Date.now()}_${i}`;
+            await send({ type: "tool_call", id: callId, name: act.tool, args: act.args });
+            const res = await executeTool(act.tool, act.args, workspaceDir, db);
+            await send({
+              type: "tool_result",
+              id: callId,
+              name: act.tool,
+              ok: res.ok,
+              output: res.output,
+            });
+          }
+        }
+
+        const saved = appendMessage(db, chatId, "assistant", finalAnswer || "(Çıktı yok)", label);
+        touchChat(db, chatId, null, label, undefined, cliAgent?.id ?? null);
+        if (finalAnswer) {
           recordMemoryItem(db, {
             kind: "chat",
             sourceId: chatId,
             title: content.slice(0, 120),
-            content: answer.trim().slice(0, 2000),
+            content: finalAnswer.slice(0, 2000),
           });
         }
         await send({ type: "done", message: saved, sources: grounding.sources });

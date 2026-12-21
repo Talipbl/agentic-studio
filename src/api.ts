@@ -371,6 +371,7 @@ export async function sendMessage(
     model?: string;
     agentId?: string | null;
     cliToolId?: string | null;
+    cliModel?: string | null;
     workspaceDir?: string;
   },
   onEvent: (event: StreamEvent) => void,
