@@ -17,6 +17,7 @@ import {
   rateEvaluation,
   runSingleNode,
   updateCapability,
+  updateProject,
   type Agent,
   type CapabilityProfile,
   type CliToolStatus,
@@ -397,6 +398,7 @@ export function AgentGridStudio({
   const [scoreDraft, setScoreDraft] = useState("0.75");
   const [sessionMenu, setSessionMenu] = useState<{ x: number; y: number; taskId: string } | null>(null);
   const [nodeMenu, setNodeMenu] = useState<{ x: number; y: number; nodeId: string } | null>(null);
+  const [projectMenu, setProjectMenu] = useState<{ x: number; y: number; projectId: string } | null>(null);
 
   // Dedicated Görev Sohbeti panel, node linking, single-node run & projects
   const [showChatPanel, setShowChatPanel] = useState(true);
@@ -549,10 +551,11 @@ export function AgentGridStudio({
   }, [loadMeta]);
 
   useEffect(() => {
-    if (!sessionMenu && !nodeMenu) return;
+    if (!sessionMenu && !nodeMenu && !projectMenu) return;
     const close = () => {
       setSessionMenu(null);
       setNodeMenu(null);
+      setProjectMenu(null);
     };
     window.addEventListener("click", close);
     window.addEventListener("scroll", close, true);
@@ -560,7 +563,7 @@ export function AgentGridStudio({
       window.removeEventListener("click", close);
       window.removeEventListener("scroll", close, true);
     };
-  }, [sessionMenu, nodeMenu]);
+  }, [sessionMenu, nodeMenu, projectMenu]);
 
   useEffect(() => {
     if (!error) return;
@@ -605,9 +608,10 @@ export function AgentGridStudio({
           setLinkingFromNodeId(null);
           return;
         }
-        if (sessionMenu || nodeMenu) {
+        if (sessionMenu || nodeMenu || projectMenu) {
           setSessionMenu(null);
           setNodeMenu(null);
+          setProjectMenu(null);
           return;
         }
       }
@@ -646,6 +650,41 @@ export function AgentGridStudio({
     setActiveTaskId(next.id);
     onChangeSecondaryView(null);
     setSessionMenu(null);
+  }
+
+  function handleCreateTaskInProject(projectId: string) {
+    const next = { ...createBlankTask(tasks.length + 1, readySummary), projectId };
+    setTasks((prev) => [next, ...prev]);
+    setCollapsedProjects((prev) => ({ ...prev, [projectId]: false }));
+    setActiveTaskId(next.id);
+    onChangeSecondaryView(null);
+    setProjectMenu(null);
+    setShowChatPanel(true);
+    window.setTimeout(() => chatInputRef.current?.focus(), 40);
+  }
+
+  async function handleRenameProject(projectId: string) {
+    const proj = projects.find((p) => p.id === projectId);
+    setProjectMenu(null);
+    if (!proj) return;
+    const nextName = window.prompt("Yeni proje adı:", proj.name)?.trim();
+    if (!nextName || nextName === proj.name) return;
+    try {
+      const { project } = await updateProject(projectId, { name: nextName });
+      setProjects((prev) => prev.map((p) => (p.id === projectId ? project : p)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Proje adı güncellenemedi.");
+    }
+  }
+
+  async function handleChangeProjectColor(projectId: string, color: string) {
+    setProjectMenu(null);
+    try {
+      const { project } = await updateProject(projectId, { color });
+      setProjects((prev) => prev.map((p) => (p.id === projectId ? project : p)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Proje rengi güncellenemedi.");
+    }
   }
 
   function openSession(taskId: string) {
@@ -2488,8 +2527,18 @@ export function AgentGridStudio({
                       onClick={() =>
                         setCollapsedProjects((prev) => ({ ...prev, [proj.id]: !prev[proj.id] }))
                       }
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSessionMenu(null);
+                        setNodeMenu(null);
+                        setProjectMenu({ x: e.clientX, y: e.clientY, projectId: proj.id });
+                      }}
                     >
                       <div className="project-flag-left">
+                        <span className="muted" style={{ fontSize: 10 }}>
+                          {collapsed ? "▸" : "▾"}
+                        </span>
                         <span className="project-flag-dot" style={{ background: proj.color }} />
                         <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {proj.name}
@@ -2497,6 +2546,17 @@ export function AgentGridStudio({
                         <span className="muted" style={{ fontSize: 10 }}>({projTasks.length})</span>
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                        <button
+                          type="button"
+                          className="node-mini-btn"
+                          title="Bu projede yeni görev başlat"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleCreateTaskInProject(proj.id);
+                          }}
+                        >
+                          +
+                        </button>
                         <button
                           type="button"
                           className="project-flag-badge"
@@ -2507,17 +2567,6 @@ export function AgentGridStudio({
                           }}
                         >
                           {proj.decisionCount} karar
-                        </button>
-                        <button
-                          type="button"
-                          className="node-mini-btn"
-                          title="Projeyi sil"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleDeleteProject(proj.id);
-                          }}
-                        >
-                          ×
                         </button>
                       </div>
                     </div>
@@ -3884,6 +3933,79 @@ export function AgentGridStudio({
           </div>
         )}
       </div>
+      {projectMenu && (() => {
+        const proj = projects.find((p) => p.id === projectMenu.projectId);
+        if (!proj) return null;
+        const collapsed = Boolean(collapsedProjects[proj.id]);
+        const colors = ["#3b82f6", "#10b981", "#f59e0b", "#ec4899", "#8b5cf6", "#06b6d4", "#ef4444"];
+        return (
+          <div
+            className="session-context-menu"
+            style={{ left: projectMenu.x, top: projectMenu.y }}
+            onClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <div className="context-menu-label">{proj.name}</div>
+            <button type="button" onClick={() => handleCreateTaskInProject(proj.id)}>
+              + Bu projede yeni görev
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCollapsedProjects((prev) => ({ ...prev, [proj.id]: !prev[proj.id] }));
+                setProjectMenu(null);
+              }}
+            >
+              {collapsed ? "Genişlet" : "Daralt"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setProjectMenu(null);
+                void openProjectDecisions(proj);
+              }}
+            >
+              Karar hafızası ({proj.decisionCount})
+            </button>
+            <button type="button" onClick={() => void handleRenameProject(proj.id)}>
+              Yeniden adlandır
+            </button>
+            <div className="context-menu-divider" />
+            <div className="context-menu-label">Renk</div>
+            <div style={{ display: "flex", gap: 6, padding: "4px 10px 6px" }}>
+              {colors.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  title={c}
+                  onClick={() => void handleChangeProjectColor(proj.id, c)}
+                  style={{
+                    width: 16,
+                    height: 16,
+                    padding: 0,
+                    minWidth: 16,
+                    borderRadius: "50%",
+                    background: c,
+                    border: proj.color === c ? "2px solid #fff" : "1px solid rgba(255,255,255,0.25)",
+                  }}
+                />
+              ))}
+            </div>
+            <div className="context-menu-divider" />
+            <button
+              type="button"
+              className="danger"
+              onClick={() => {
+                setProjectMenu(null);
+                handleDeleteProject(proj.id);
+              }}
+            >
+              Projeyi sil
+            </button>
+          </div>
+        );
+      })()}
+
       {sessionMenu && (
         <div
           className="session-context-menu"
