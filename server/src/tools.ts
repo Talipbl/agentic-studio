@@ -15,6 +15,7 @@ import {
 } from "./assistant.ts";
 import type { AppDatabase } from "./db.ts";
 import { searchMemory } from "./rag.ts";
+import { checkCommandSandbox, getSandboxMode, recordCommandLog } from "./security.ts";
 
 export type ToolDefinition = {
   type: "function";
@@ -585,12 +586,62 @@ export async function executeTool(
     switch (name) {
       case "read_file":
         return await runReadFile(args, workspaceDir);
-      case "write_file":
-        return await runWriteFile(args, workspaceDir);
+      case "write_file": {
+        const started = Date.now();
+        const mode = db ? getSandboxMode(db) : "workspace";
+        const res = await runWriteFile(args, workspaceDir);
+        if (db) {
+          recordCommandLog(db, {
+            toolName: "write_file",
+            command: typeof args.path === "string" ? args.path : "(dosya)",
+            workspaceDir,
+            sandboxMode: mode,
+            status: res.ok ? "ok" : "error",
+            approved: true,
+            durationMs: Date.now() - started,
+            outputPreview: res.output,
+          });
+        }
+        return res;
+      }
       case "search_dir":
         return await runSearchDir(args, workspaceDir);
-      case "run_terminal":
-        return await runTerminal(args, workspaceDir);
+      case "run_terminal": {
+        const started = Date.now();
+        const cmd = typeof args.command === "string" ? args.command.trim() : "";
+        const mode = db ? getSandboxMode(db) : "workspace";
+        const check = checkCommandSandbox(cmd, mode);
+        if (!check.allowed) {
+          const msg = check.reason ?? "Komut sandbox politikası tarafından engellendi.";
+          if (db) {
+            recordCommandLog(db, {
+              toolName: "run_terminal",
+              command: cmd,
+              workspaceDir,
+              sandboxMode: mode,
+              status: "blocked",
+              approved: false,
+              durationMs: Date.now() - started,
+              outputPreview: msg,
+            });
+          }
+          return { ok: false, output: msg };
+        }
+        const res = await runTerminal(args, workspaceDir);
+        if (db) {
+          recordCommandLog(db, {
+            toolName: "run_terminal",
+            command: cmd,
+            workspaceDir,
+            sandboxMode: mode,
+            status: res.ok ? "ok" : "error",
+            approved: true,
+            durationMs: Date.now() - started,
+            outputPreview: res.output,
+          });
+        }
+        return res;
+      }
       case "save_note":
       case "search_notes":
       case "add_todo":

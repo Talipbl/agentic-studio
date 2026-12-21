@@ -76,6 +76,22 @@ import {
   markNotificationRead,
   subscribeNotifications,
 } from "./notifications.ts";
+import { formatFriendlyError } from "./errors.ts";
+import {
+  clearCommandLogs,
+  getSandboxMode,
+  listCommandLogs,
+  recordCommandLog,
+  setSandboxMode,
+  type SandboxMode,
+} from "./security.ts";
+import {
+  buildChatMarkdown,
+  buildStudioTaskMarkdown,
+  buildWorkflowMarkdown,
+  buildWorkflowRunMarkdown,
+  writeMarkdownFile,
+} from "./export.ts";
 import {
   getAdapter,
   getAllAdapterStatuses,
@@ -172,11 +188,28 @@ app.use(
 );
 
 app.onError((error, c) => {
+  const friendly = formatFriendlyError(error);
   if (error instanceof HttpError) {
-    return c.json({ error: error.message }, error.status as 400 | 404 | 502);
+    return c.json(
+      {
+        error: `${friendly.title}: ${friendly.message}`,
+        code: friendly.code,
+        title: friendly.title,
+        nextStep: friendly.nextStep,
+      },
+      error.status as 400 | 404 | 502,
+    );
   }
   console.error(error);
-  return c.json({ error: "Beklenmeyen bir sunucu hatası oluştu." }, 500);
+  return c.json(
+    {
+      error: `${friendly.title}: ${friendly.message}`,
+      code: friendly.code,
+      title: friendly.title,
+      nextStep: friendly.nextStep,
+    },
+    500,
+  );
 });
 
 function notFound(c: Context, message: string) {
@@ -669,6 +702,108 @@ app.post("/notifications/read-all", (c) => {
 app.delete("/notifications", (c) => {
   const deleted = clearNotifications(db);
   return c.json({ ok: true, deleted });
+});
+
+// ---- Security, Sandbox & Command Audit Logs (Stage 7: RAG-45) ----
+
+app.get("/security/policy", (c) => {
+  return c.json({
+    sandboxMode: getSandboxMode(db),
+    tools: AVAILABLE_TOOLS,
+    agents: listAgents(db).map((a) => ({
+      id: a.id,
+      name: a.name,
+      role: a.role,
+      tools: a.tools,
+    })),
+  });
+});
+
+app.put("/security/policy", async (c) => {
+  const body = await c.req.json<{ sandboxMode?: unknown }>().catch(() => null);
+  const mode = body?.sandboxMode;
+  if (mode !== "workspace" && mode !== "strict" && mode !== "off") {
+    throw new HttpError(400, "Geçerli sandbox modu seçin: workspace, strict veya off.");
+  }
+  return c.json({ sandboxMode: setSandboxMode(db, mode as SandboxMode) });
+});
+
+app.get("/security/logs", (c) => {
+  const limit = Number(c.req.query("limit") ?? 80);
+  return c.json({ logs: listCommandLogs(db, Number.isFinite(limit) ? limit : 80) });
+});
+
+app.delete("/security/logs", (c) => {
+  return c.json({ ok: true, deleted: clearCommandLogs(db) });
+});
+
+// ---- Markdown Export (Stage 7: RAG-46) ----
+
+app.post("/export/chat/:id", async (c) => {
+  const body = await c.req.json<{ workspaceDir?: unknown }>().catch(() => null);
+  const workspaceDir =
+    typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
+      ? body.workspaceDir.trim()
+      : process.cwd();
+  const { title, markdown } = buildChatMarkdown(db, c.req.param("id"));
+  const written = await writeMarkdownFile(workspaceDir, "sohbet", title, markdown);
+  return c.json(written);
+});
+
+app.post("/export/workflow/:id", async (c) => {
+  const body = await c.req.json<{ workspaceDir?: unknown }>().catch(() => null);
+  const workspaceDir =
+    typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
+      ? body.workspaceDir.trim()
+      : process.cwd();
+  const { title, markdown } = buildWorkflowMarkdown(db, c.req.param("id"));
+  const written = await writeMarkdownFile(workspaceDir, "akis", title, markdown);
+  return c.json(written);
+});
+
+app.post("/export/workflow-run/:id", async (c) => {
+  const body = await c.req.json<{ workspaceDir?: unknown }>().catch(() => null);
+  const workspaceDir =
+    typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
+      ? body.workspaceDir.trim()
+      : process.cwd();
+  const { title, markdown } = buildWorkflowRunMarkdown(db, c.req.param("id"));
+  const written = await writeMarkdownFile(workspaceDir, "akis-calistirma", title, markdown);
+  return c.json(written);
+});
+
+app.post("/export/studio-task", async (c) => {
+  const body = await c.req
+    .json<{
+      title?: unknown;
+      workspaceDir?: unknown;
+      messages?: Array<{ sender: string; time?: string; text: string }>;
+      nodes?: Array<{ name: string; role?: string; status?: string; output?: string }>;
+    }>()
+    .catch(() => null);
+  const title = typeof body?.title === "string" && body.title.trim() ? body.title.trim() : "gorev";
+  const workspaceDir =
+    typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
+      ? body.workspaceDir.trim()
+      : process.cwd();
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  const nodes = Array.isArray(body?.nodes) ? body.nodes : [];
+  const markdown = buildStudioTaskMarkdown({ title, messages, nodes });
+  const written = await writeMarkdownFile(workspaceDir, "gorev", title, markdown);
+  return c.json(written);
+});
+
+// ---- App Version & Update Status (Stage 7: RAG-47) ----
+
+app.get("/app/version", async (c) => {
+  const ragHealth = await getRagSidecarHealth();
+  return c.json({
+    version: "0.1.0",
+    nodeVersion: process.version,
+    platform: process.platform,
+    updateChannel: "stable",
+    pythonRagAvailable: ragHealth.reachable,
+  });
 });
 
 app.delete("/projects/:id/decisions/:decisionId", (c) => {
@@ -1591,6 +1726,21 @@ app.post("/chats/:id/messages", async (c) => {
               return;
             }
             if (!approved) {
+              recordCommandLog(db, {
+                toolName,
+                command:
+                  typeof tc.args.command === "string"
+                    ? tc.args.command
+                    : typeof tc.args.path === "string"
+                      ? tc.args.path
+                      : JSON.stringify(tc.args),
+                workspaceDir,
+                sandboxMode: getSandboxMode(db),
+                status: "denied",
+                approved: false,
+                durationMs: 0,
+                outputPreview: "Kullanıcı bu işlemi reddetti.",
+              });
               result = { ok: false, output: "Kullanıcı bu işlemi reddetti." };
             } else {
               result = await executeTool(toolName, tc.args, workspaceDir, db);

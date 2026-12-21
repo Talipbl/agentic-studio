@@ -1328,3 +1328,100 @@ export function subscribeNotificationsStream(
     }
   };
 }
+
+// ---- Stage 7: Security, Export & App Info ----
+
+export type SandboxMode = "workspace" | "strict" | "off";
+
+export type CommandAuditLog = {
+  id: string;
+  toolName: string;
+  command: string;
+  workspaceDir: string;
+  sandboxMode: SandboxMode;
+  status: "ok" | "error" | "blocked" | "denied";
+  approved: boolean;
+  durationMs: number;
+  outputPreview: string;
+  createdAt: string;
+};
+
+export type SecurityPolicyResponse = {
+  sandboxMode: SandboxMode;
+  tools: ToolInfo[];
+  agents: Array<{ id: string; name: string; role: string; tools: ToolName[] }>;
+};
+
+export type ExportMarkdownResponse = {
+  path: string;
+  filename: string;
+  bytes: number;
+  markdown: string;
+};
+
+export type AppVersionResponse = {
+  version: string;
+  nodeVersion: string;
+  platform: string;
+  updateChannel: string;
+  pythonRagAvailable: boolean;
+};
+
+export function fetchSecurityPolicy(): Promise<SecurityPolicyResponse> {
+  return request("/security/policy");
+}
+
+export function updateSandboxMode(sandboxMode: SandboxMode): Promise<{ sandboxMode: SandboxMode }> {
+  return request("/security/policy", { method: "PUT", body: JSON.stringify({ sandboxMode }) });
+}
+
+export function fetchCommandLogs(limit = 80): Promise<{ logs: CommandAuditLog[] }> {
+  return request(`/security/logs?limit=${limit}`);
+}
+
+export function clearCommandLogs(): Promise<{ ok: boolean; deleted: number }> {
+  return request("/security/logs", { method: "DELETE" });
+}
+
+export function exportChatMarkdown(
+  chatId: string,
+  workspaceDir?: string,
+): Promise<ExportMarkdownResponse> {
+  return request(`/export/chat/${chatId}`, {
+    method: "POST",
+    body: JSON.stringify({ workspaceDir }),
+  });
+}
+
+export function exportWorkflowMarkdown(
+  workflowId: string,
+  workspaceDir?: string,
+): Promise<ExportMarkdownResponse> {
+  return request(`/export/workflow/${workflowId}`, {
+    method: "POST",
+    body: JSON.stringify({ workspaceDir }),
+  });
+}
+
+export function exportWorkflowRunMarkdown(
+  runId: string,
+  workspaceDir?: string,
+): Promise<ExportMarkdownResponse> {
+  return request(`/export/workflow-run/${runId}`, {
+    method: "POST",
+    body: JSON.stringify({ workspaceDir }),
+  });
+}
+
+export function exportStudioTaskMarkdown(input: {
+  title: string;
+  workspaceDir?: string;
+  messages: Array<{ sender: string; time?: string; text: string }>;
+  nodes?: Array<{ name: string; role?: string; status?: string; output?: string }>;
+}): Promise<ExportMarkdownResponse> {
+  return request("/export/studio-task", { method: "POST", body: JSON.stringify(input) });
+}
+
+export function fetchAppVersion(): Promise<AppVersionResponse> {
+  return request("/app/version");
+}

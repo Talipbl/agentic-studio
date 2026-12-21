@@ -27,6 +27,14 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "Talip Bulundu",
+    "shortDescription": "Çok ajanlı yerel ve bulut AI çalışma alanı",
+    "longDescription": "Windows üzerinde yerel/bulut modelleri, CLI araçlarını, yerel RAG ve kişisel asistanı birlikte yöneten masaüstü uygulaması.",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

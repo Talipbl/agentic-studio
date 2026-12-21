@@ -304,6 +304,19 @@ CREATE TABLE IF NOT EXISTS app_notifications (
   read INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS command_audit_logs (
+  id TEXT PRIMARY KEY,
+  tool_name TEXT NOT NULL,
+  command TEXT NOT NULL,
+  workspace_dir TEXT NOT NULL,
+  sandbox_mode TEXT NOT NULL DEFAULT 'workspace',
+  status TEXT NOT NULL,
+  approved INTEGER NOT NULL DEFAULT 1,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  output_preview TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 `;
 
 export function resolveDatabasePath(): string {
@@ -380,7 +393,7 @@ export function openDatabase(dbPath = resolveDatabasePath()): AppDatabase {
   db.prepare(
     `INSERT INTO settings (key, value) VALUES (?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
-  ).run("schema_version", "8");
+  ).run("schema_version", "9");
   return db;
 }
 

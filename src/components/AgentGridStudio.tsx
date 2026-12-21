@@ -7,6 +7,7 @@ import {
   deleteProject,
   deleteProjectDecision,
   executePlan,
+  exportStudioTaskMarkdown,
   fetchCapabilities,
   fetchPresets,
   fetchProjectDecisions,
@@ -35,6 +36,7 @@ import {
 } from "../api";
 import { WorkspacePicker } from "./WorkspacePicker";
 import { NotificationCenter } from "./NotificationCenter";
+import { QuickTaskModal } from "./QuickTaskModal";
 import { isTauriRuntime } from "../workspace";
 import "../agent-grid.css";
 
@@ -48,7 +50,8 @@ export type SecondaryView =
   | "compare"
   | "workflows"
   | "rag"
-  | "assistant";
+  | "assistant"
+  | "security";
 
 type Props = {
   agents: Agent[];
@@ -397,6 +400,71 @@ export function AgentGridStudio({
 
   // Dedicated Görev Sohbeti panel, node linking, single-node run & projects
   const [showChatPanel, setShowChatPanel] = useState(true);
+  const [quickTaskOpen, setQuickTaskOpen] = useState(false);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setQuickTaskOpen((v) => !v);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+        const viewMap: Record<string, SecondaryView> = {
+          "1": null,
+          "2": "assistant",
+          "3": "rag",
+          "4": "workflows",
+          "5": "security",
+        };
+        if (e.key in viewMap) {
+          e.preventDefault();
+          onChangeSecondaryView(viewMap[e.key]);
+        }
+      }
+      if (e.key === "Escape" && quickTaskOpen) {
+        setQuickTaskOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onChangeSecondaryView, quickTaskOpen]);
+
+  async function handleExportActiveTask() {
+    if (!activeTask) return;
+    try {
+      const res = await exportStudioTaskMarkdown({
+        title: activeTask.title,
+        workspaceDir,
+        messages: activeTask.chatMessages.map((m) => ({
+          sender: m.sender,
+          time: m.time,
+          text: m.text,
+        })),
+        nodes: activeTask.nodes.map((n) => ({
+          name: n.name,
+          role: n.role,
+          status: n.status,
+          output: n.messages
+            .filter((m) => m.type === "output")
+            .map((m) => m.text)
+            .join("\n\n"),
+        })),
+      });
+      const blob = new Blob([res.markdown], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = res.filename;
+      a.click();
+      URL.revokeObjectURL(url);
+      setExportNotice(`Dışa aktarıldı: exports/${res.filename}`);
+      window.setTimeout(() => setExportNotice(null), 5000);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Markdown dışa aktarılamadı.");
+    }
+  }
   const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
   const chatMessagesEndRef = useRef<HTMLDivElement | null>(null);
   const [linkingFromNodeId, setLinkingFromNodeId] = useState<string | null>(null);
@@ -2603,6 +2671,21 @@ export function AgentGridStudio({
               >
                 Asistan
               </button>
+              <button
+                type="button"
+                className={secondaryView === "security" ? "sidebar-mini-btn active" : "sidebar-mini-btn"}
+                onClick={() => onChangeSecondaryView(secondaryView === "security" ? null : "security")}
+              >
+                Güvenlik
+              </button>
+              <button
+                type="button"
+                className="sidebar-mini-btn"
+                title="Hızlı Görev Penceresi (Ctrl+K)"
+                onClick={() => setQuickTaskOpen(true)}
+              >
+                Ctrl+K
+              </button>
               <NotificationCenter />
             </div>
 
@@ -3623,6 +3706,20 @@ export function AgentGridStudio({
                 <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                   <strong className="small">💬 Görev Sohbeti</strong>
                   <span className="pill-tag">{activeTask.chatMessages.length}</span>
+                  <button
+                    type="button"
+                    className="studio-btn"
+                    style={{ fontSize: 10, padding: "2px 6px" }}
+                    title="Sohbeti ve ajan çıktılarını Markdown (.md) olarak dışa aktar"
+                    onClick={() => void handleExportActiveTask()}
+                  >
+                    ↓ MD
+                  </button>
+                  {exportNotice && (
+                    <span className="small" style={{ color: "#34d399", fontSize: 10 }}>
+                      {exportNotice}
+                    </span>
+                  )}
                   {activeProject && (
                     <button
                       type="button"
@@ -4180,6 +4277,18 @@ export function AgentGridStudio({
           </div>
         </div>
       )}
+
+      <QuickTaskModal
+        open={quickTaskOpen}
+        onClose={() => setQuickTaskOpen(false)}
+        onLaunchTask={(prompt) => {
+          onChangeSecondaryView(null);
+          setChatInput(prompt);
+          setShowChatPanel(true);
+          window.setTimeout(() => chatInputRef.current?.focus(), 40);
+        }}
+        onNavigate={(view) => onChangeSecondaryView(view)}
+      />
 
       {toasts.length > 0 && (
         <div className="toast-stack" aria-live="polite">
