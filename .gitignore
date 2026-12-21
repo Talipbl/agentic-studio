@@ -15,6 +15,9 @@ dist-ssr
 *.db
 *.db-wal
 *.db-shm
+rag-service/.venv
+rag-service/__pycache__
+rag-service/**/__pycache__
 
 # Editor directories and files
 .vscode/*

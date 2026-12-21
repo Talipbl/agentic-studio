@@ -168,6 +168,61 @@ CREATE TABLE IF NOT EXISTS project_decisions (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS rag_indexes (
+  id TEXT PRIMARY KEY,
+  root_path TEXT NOT NULL UNIQUE,
+  label TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'idle',
+  file_count INTEGER NOT NULL DEFAULT 0,
+  chunk_count INTEGER NOT NULL DEFAULT 0,
+  embedding_mode TEXT NOT NULL DEFAULT 'local',
+  error TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS rag_chunks (
+  id TEXT PRIMARY KEY,
+  index_id TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  start_line INTEGER NOT NULL,
+  end_line INTEGER NOT NULL,
+  content TEXT NOT NULL,
+  embedding_json TEXT,
+  FOREIGN KEY (index_id) REFERENCES rag_indexes(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS rag_chunks_index_id ON rag_chunks(index_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(
+  chunk_id UNINDEXED,
+  index_id UNINDEXED,
+  rel_path,
+  content,
+  tokenize = 'unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS memory_items (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  source_id TEXT,
+  project_id TEXT,
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  embedding_json TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS memory_items_project_id ON memory_items(project_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_items_fts USING fts5(
+  item_id UNINDEXED,
+  project_id UNINDEXED,
+  title,
+  content,
+  tokenize = 'unicode61'
+);
 `;
 
 export function resolveDatabasePath(): string {
@@ -244,7 +299,7 @@ export function openDatabase(dbPath = resolveDatabasePath()): AppDatabase {
   db.prepare(
     `INSERT INTO settings (key, value) VALUES (?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
-  ).run("schema_version", "6");
+  ).run("schema_version", "7");
   return db;
 }
 

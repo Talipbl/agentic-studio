@@ -11,7 +11,7 @@ npm install
 npm run tauri:dev
 ```
 
-Gereksinimler: Node.js, Rust, Windows C++ Build Tools.
+Gereksinimler: Node.js, Python 3.12, Rust, Windows C++ Build Tools.
 
 Arayüz teması tarayıcıdaki stüdyo görünümüyle aynıdır. Tauri açıkken ayrıca `npm run server` çalıştırmayın; 47821 portu çakışır.
 
@@ -28,3 +28,15 @@ npm run dev
 ```
 
 Sağlık kontrolü: `http://127.0.0.1:47821/health`
+
+## RAG ve bellek
+
+Görev sohbetinde **Bu klasöre göre yanıtla** açıkken uygulama seçilen çalışma klasörünü indeksler, ilgili parçaları bağlama ekler ve kaynak dosya/satır gösterir. Önceki görev ve sohbet özetleri kısa bellek olarak sonraki yanıtlara taşınır. İndeks durumu ve arama için kenar çubuğundaki **RAG** paneli kullanılır.
+
+Varsayılan motor Python yan servisidir (`127.0.0.1:47822`): FastAPI, LlamaIndex, Chroma ve yerel `all-MiniLM-L6-v2` ONNX gömüleri. PDF ve DOCX de indekslenir. Node arka uç bu servisi kendisi başlatır ve kapatır. Python yoksa veya servis düşerse Node + SQLite FTS5 yedeği kullanılır.
+
+```bash
+npm run rag:setup
+```
+
+Yan servisi elle başlatmak için: `npm run rag`. Üretim LLM çağrıları Node tarafında kalır; Python yalnızca ingest ve retrieve yapar.

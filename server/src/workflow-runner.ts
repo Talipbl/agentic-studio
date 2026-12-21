@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "./db.ts";
+import { buildGroundingContext, recordMemoryItem } from "./rag.ts";
 import {
   describeStepTarget,
   executeStepTarget,
@@ -295,8 +296,12 @@ function buildSequentialPrompt(
   originalInput: string,
   step: WorkflowStep,
   previousOutputs: Array<{ name: string; output: string }>,
+  groundingText = "",
 ): string {
   const parts: string[] = [`Ana görev:\n${originalInput}`];
+  if (groundingText.trim()) {
+    parts.push(groundingText.trim());
+  }
   if (previousOutputs.length > 0) {
     const prev = previousOutputs
       .map((item, idx) => `### Adım ${idx + 1}: ${item.name}\n${item.output}`)
@@ -341,6 +346,10 @@ export async function runSequentialWorkflow(
     });
 
     const previousOutputs: Array<{ name: string; output: string }> = [];
+    const grounding = await buildGroundingContext(db, {
+      query: options.input,
+      workspaceDir: options.workspaceDir,
+    });
 
     for (let i = 0; i < workflow.steps.length; i++) {
       if (signal.aborted) {
@@ -360,7 +369,7 @@ export async function runSequentialWorkflow(
       const step = workflow.steps[i];
       const stepId = stepIds[i];
       const targetLabel = planned[i].targetLabel;
-      const prompt = buildSequentialPrompt(options.input, step, previousOutputs);
+      const prompt = buildSequentialPrompt(options.input, step, previousOutputs, grounding.text);
 
       markStepRunning(db, stepId, prompt);
       await onEvent({
@@ -433,6 +442,14 @@ export async function runSequentialWorkflow(
     }
 
     const finalOutput = previousOutputs[previousOutputs.length - 1]?.output ?? "";
+    if (finalOutput.trim()) {
+      recordMemoryItem(db, {
+        kind: "task",
+        sourceId: runId,
+        title: options.input.slice(0, 120),
+        content: finalOutput.trim().slice(0, 2000),
+      });
+    }
     markRunFinished(db, runId, "completed", finalOutput);
     await onEvent({
       type: "run_done",
@@ -556,15 +573,23 @@ export async function runTeamWorkflow(
       return runId;
     };
 
+    const grounding = await buildGroundingContext(db, {
+      query: options.input,
+      workspaceDir: options.workspaceDir,
+    });
+
     // 1. Yönetici görevi böler
     const specialistCatalog = specialists
       .map((s) => `- ${s.name}: ${s.instruction || "Uzman"}`)
       .join("\n");
     const planPrompt = [
       `Ana görev:\n${options.input}`,
+      grounding.text,
       `Takımındaki uzmanlar:\n${specialistCatalog}`,
       `Görevi bu uzmanlara böl. Mümkünse aşağıdaki JSON biçiminde yanıt ver:\n{"tasks": [{"specialist": "Uzman Adı", "prompt": "Uzmana özel alt görev"}]}`,
-    ].join("\n\n");
+    ]
+      .filter(Boolean)
+      .join("\n\n");
 
     markStepRunning(db, stepIds[0], planPrompt);
     await onEvent({
@@ -673,9 +698,12 @@ export async function runTeamWorkflow(
       .join("\n\n");
     const synthPrompt = [
       `Ana görev:\n${options.input}`,
+      grounding.text,
       `Uzmanlardan gelen sonuçlar:\n${combinedSpecialistText}`,
       `Tüm uzman çıktılarını çelişkileri gidererek tek, tutarlı ve uygulanabilir bir final yanıtında birleştir.`,
-    ].join("\n\n---\n\n");
+    ]
+      .filter(Boolean)
+      .join("\n\n---\n\n");
 
     markStepRunning(db, synthStepId, synthPrompt);
     await onEvent({
@@ -704,6 +732,14 @@ export async function runTeamWorkflow(
       }
       markStepFinished(db, synthStepId, "completed", finalOutput);
       await onEvent({ type: "step_done", runId, stepIndex: synthIndex, output: finalOutput });
+      if (finalOutput.trim()) {
+        recordMemoryItem(db, {
+          kind: "task",
+          sourceId: runId,
+          title: options.input.slice(0, 120),
+          content: finalOutput.trim().slice(0, 2000),
+        });
+      }
       markRunFinished(db, runId, "completed", finalOutput, specialistError);
       await onEvent({ type: "run_done", runId, status: "completed", finalOutput });
     } catch (error) {

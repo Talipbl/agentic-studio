@@ -24,7 +24,8 @@ import {
 } from "./cli-adapters/registry.ts";
 import type { CliRunMode, CliToolStatus } from "./cli-adapters/types.ts";
 import { getProviderRecord, listModels, listProviders } from "./providers.ts";
-import { addProjectDecision, formatProjectDecisionsContext } from "./projects.ts";
+import { addProjectDecision } from "./projects.ts";
+import { buildGroundingContext, recordMemoryItem, type RagSource } from "./rag.ts";
 import { getOrchestratorSettings } from "./settings.ts";
 import { executeStepTarget, type WorkflowStep } from "./workflows.ts";
 
@@ -101,6 +102,11 @@ export type OrchestrationEvent =
       stepIndex: number;
       evaluation: TaskEvaluation;
       profile: CapabilityProfile;
+    }
+  | {
+      type: "rag_context";
+      sources: RagSource[];
+      indexLabel: string | null;
     }
   | {
       type: "orchestration_done";
@@ -756,6 +762,8 @@ async function planWithManagerModel(
     candidates: Candidate[];
     manager: ManagerSelection;
     projectId?: string | null;
+    ragEnabled?: boolean;
+    ragIndexId?: string | null;
     intervention?: {
       message: string;
       priorSteps: PriorStepContext[];
@@ -763,7 +771,14 @@ async function planWithManagerModel(
   },
 ): Promise<OrchestratorPlan> {
   const managerAgent = getAgent(db, MANAGER_AGENT_ID);
-  const projectContext = formatProjectDecisionsContext(db, input.projectId);
+  const grounding = await buildGroundingContext(db, {
+    query: input.intervention ? `${input.task}\n${input.intervention.message}` : input.task,
+    workspaceDir: input.workspaceDir,
+    projectId: input.projectId,
+    ragEnabled: input.ragEnabled,
+    ragIndexId: input.ragIndexId,
+  });
+  const projectContext = grounding.text;
   const raw = await callManagerModelRaw(
     db,
     input.manager,
@@ -821,6 +836,8 @@ export async function planOrchestration(
     workspaceDir: string;
     presetId?: string | null;
     projectId?: string | null;
+    ragEnabled?: boolean;
+    ragIndexId?: string | null;
     managerMode?: string | null;
     managerProviderId?: string | null;
     managerModel?: string | null;
@@ -849,6 +866,8 @@ export async function planOrchestration(
         candidates,
         manager,
         projectId: input.projectId ?? null,
+        ragEnabled: input.ragEnabled,
+        ragIndexId: input.ragIndexId,
       });
       return { inventory, plan };
     } catch (error) {
@@ -874,6 +893,8 @@ export async function planIntervention(
     workspaceDir: string;
     presetId?: string | null;
     projectId?: string | null;
+    ragEnabled?: boolean;
+    ragIndexId?: string | null;
     managerMode?: string | null;
     managerProviderId?: string | null;
     managerModel?: string | null;
@@ -901,6 +922,8 @@ export async function planIntervention(
         candidates,
         manager,
         projectId: input.projectId ?? null,
+        ragEnabled: input.ragEnabled,
+        ragIndexId: input.ragIndexId,
         intervention: {
           message: input.intervention,
           priorSteps: input.priorSteps,
@@ -1176,13 +1199,22 @@ export async function executeOrchestration(
     workspaceDir: string;
     signal: AbortSignal;
     projectId?: string | null;
+    ragEnabled?: boolean;
+    ragIndexId?: string | null;
     priorSteps?: PriorStepContext[];
     interventionNote?: string | null;
   },
   onEvent: (event: OrchestrationEvent) => Promise<void>,
 ): Promise<void> {
   const { plan, workspaceDir, signal } = input;
-  const projectContext = formatProjectDecisionsContext(db, input.projectId);
+  const grounding = await buildGroundingContext(db, {
+    query: plan.task,
+    workspaceDir,
+    projectId: input.projectId,
+    ragEnabled: input.ragEnabled,
+    ragIndexId: input.ragIndexId,
+  });
+  const projectContext = grounding.text;
   const runId = randomUUID();
   const runController = new AbortController();
   const handle: ActiveRunHandle = {
@@ -1209,6 +1241,13 @@ export async function executeOrchestration(
 
   try {
     await emit({ type: "run_started", runId });
+    if (grounding.sources.length > 0) {
+      await emit({
+        type: "rag_context",
+        sources: grounding.sources,
+        indexLabel: grounding.index?.label ?? null,
+      });
+    }
     if (input.interventionNote) {
       await emit({ type: "manager_intervention", note: input.interventionNote, plan });
     }
@@ -1773,6 +1812,20 @@ export async function executeOrchestration(
       }
     }
 
+    if (finalStatus === "completed" && finalOutput.trim()) {
+      try {
+        recordMemoryItem(db, {
+          kind: "task",
+          sourceId: plan.planId,
+          projectId: input.projectId ?? null,
+          title: plan.task.slice(0, 120),
+          content: finalOutput.trim().slice(0, 2000),
+        });
+      } catch {
+        // bellek yazılamazsa akışı bozma
+      }
+    }
+
     await emit({
       type: "orchestration_done",
       status: finalStatus,
@@ -1805,6 +1858,8 @@ export async function executeSingleNode(
     upstreamOutputs?: Array<{ name: string; role?: string; output: string }>;
     workspaceDir: string;
     projectId?: string | null;
+    ragEnabled?: boolean;
+    ragIndexId?: string | null;
     signal: AbortSignal;
   },
   onEvent: (ev: SingleNodeRunEvent) => Promise<void>,
@@ -1855,7 +1910,14 @@ export async function executeSingleNode(
   const resolvedModelLabel = wantsAuto ? `Auto (${model})` : `${model}`;
   await onEvent({ type: "start", resolvedModel: resolvedModelLabel });
 
-  const projectContext = formatProjectDecisionsContext(db, input.projectId);
+  const grounding = await buildGroundingContext(db, {
+    query: input.prompt,
+    workspaceDir: input.workspaceDir,
+    projectId: input.projectId,
+    ragEnabled: input.ragEnabled,
+    ragIndexId: input.ragIndexId,
+  });
+  const projectContext = grounding.text;
   const blocks: string[] = [];
   if (effectiveSystemPrompt) {
     blocks.push(`[Ajan Rolü ve Kuralları — ${input.nodeName} (${input.role})]:\n${effectiveSystemPrompt}`);
@@ -1923,6 +1985,19 @@ export async function executeSingleNode(
           sessionId: null,
           title: `${input.nodeName} — ${input.prompt.slice(0, 80)}`,
           summary: output.trim().slice(0, 2000),
+        });
+      } catch {
+        // yoksay
+      }
+    }
+    if (output.trim()) {
+      try {
+        recordMemoryItem(db, {
+          kind: "task",
+          sourceId: input.agentId ?? input.nodeName,
+          projectId: input.projectId ?? null,
+          title: `${input.nodeName} — ${input.prompt.slice(0, 80)}`,
+          content: output.trim().slice(0, 2000),
         });
       } catch {
         // yoksay

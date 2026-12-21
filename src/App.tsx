@@ -23,6 +23,7 @@ import { AgentsPanel } from "./components/AgentsPanel";
 import { CliToolsPanel } from "./components/CliToolsPanel";
 import { ComparePanel } from "./components/ComparePanel";
 import { ProvidersPanel } from "./components/ProvidersPanel";
+import { RagPanel } from "./components/RagPanel";
 import { WorkflowsPanel } from "./components/WorkflowsPanel";
 import "./App.css";
 
@@ -159,6 +160,9 @@ export function App() {
           onWorkspaceChange={setWorkspaceDir}
         />
       );
+    }
+    if (secondaryView === "rag") {
+      return <RagPanel workspaceDir={workspaceDir} onWorkspaceChange={setWorkspaceDir} />;
     }
     if (secondaryView === "workflows") {
       return (

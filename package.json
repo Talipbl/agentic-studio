@@ -8,6 +8,8 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "server": "tsx server/src/index.ts",
+    "rag": "rag-service\\.venv\\Scripts\\python.exe rag-service/run.py",
+    "rag:setup": "py -3.12 -m venv rag-service/.venv && rag-service\\.venv\\Scripts\\python.exe -m pip install -r rag-service/requirements.txt",
     "tauri": "tauri",
     "tauri:dev": "tauri dev"
   },

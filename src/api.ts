@@ -6,6 +6,11 @@ export type HealthResponse = {
   database: boolean;
   dbPath: string;
   tables: string[];
+  rag?: {
+    sidecar: boolean;
+    engine: string;
+    embedding: string;
+  };
 };
 
 export type ProviderKind = "ollama" | "openai-compatible";
@@ -652,6 +657,11 @@ export type OrchestrationEvent =
       profile: CapabilityProfile;
     }
   | {
+      type: "rag_context";
+      sources: RagSource[];
+      indexLabel: string | null;
+    }
+  | {
       type: "orchestration_done";
       status: "completed" | "failed" | "stopped";
       finalOutput: string;
@@ -709,7 +719,8 @@ export function planTask(input: {
   workspaceDir?: string;
   presetId?: string | null;
   projectId?: string | null;
-} & ManagerRequest): Promise<{ plan: OrchestratorPlan }> {
+} & ManagerRequest &
+  RagRequest): Promise<{ plan: OrchestratorPlan }> {
   return request("/orchestrator/plan", { method: "POST", body: JSON.stringify(input) });
 }
 
@@ -763,7 +774,8 @@ export function executePlan(
     presetId?: string | null;
     projectId?: string | null;
     plan?: OrchestratorPlan;
-  } & ManagerRequest,
+  } & ManagerRequest &
+    RagRequest,
   onEvent: (event: OrchestrationEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -783,7 +795,8 @@ export function interveneOrchestration(
     workspaceDir?: string;
     presetId?: string | null;
     projectId?: string | null;
-  } & ManagerRequest,
+  } & ManagerRequest &
+    RagRequest,
   onEvent: (event: OrchestrationEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -807,7 +820,7 @@ export async function runSingleNode(
     upstreamOutputs?: Array<{ name: string; role?: string; output: string }>;
     workspaceDir?: string;
     projectId?: string | null;
-  },
+  } & RagRequest,
   onEvent: (event: SingleNodeRunEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -931,4 +944,70 @@ export function deleteProjectDecision(
   decisionId: string,
 ): Promise<{ ok: boolean }> {
   return request(`/projects/${projectId}/decisions/${decisionId}`, { method: "DELETE" });
+}
+
+export type RagIndexStatus = "idle" | "indexing" | "ready" | "error";
+
+export type RagIndex = {
+  id: string;
+  rootPath: string;
+  label: string;
+  status: RagIndexStatus;
+  fileCount: number;
+  chunkCount: number;
+  embeddingMode: "local" | "provider" | "python";
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type RagSource = {
+  kind: "file" | "memory";
+  path: string;
+  startLine?: number;
+  endLine?: number;
+  snippet: string;
+  score: number;
+};
+
+export type RagRequest = {
+  ragEnabled?: boolean;
+  ragIndexId?: string | null;
+};
+
+export function fetchRagIndexes(): Promise<{ indexes: RagIndex[] }> {
+  return request("/rag/indexes");
+}
+
+export function fetchRagIndexByRoot(path: string): Promise<{ index: RagIndex | null }> {
+  return request(`/rag/indexes/by-root?path=${encodeURIComponent(path)}`);
+}
+
+export function createRagIndex(input: { rootPath: string; label?: string }): Promise<{ index: RagIndex }> {
+  return request("/rag/indexes", { method: "POST", body: JSON.stringify(input) });
+}
+
+export function reindexRagIndex(id: string): Promise<{ index: RagIndex }> {
+  return request(`/rag/indexes/${id}/reindex`, { method: "POST" });
+}
+
+export function deleteRagIndex(id: string): Promise<{ ok: boolean }> {
+  return request(`/rag/indexes/${id}`, { method: "DELETE" });
+}
+
+export function searchRag(input: {
+  query: string;
+  indexId?: string | null;
+  rootPath?: string | null;
+  limit?: number;
+}): Promise<{ index: RagIndex | null; hits: RagSource[] }> {
+  return request("/rag/search", { method: "POST", body: JSON.stringify(input) });
+}
+
+export function fetchMemory(query?: string, projectId?: string | null): Promise<{ items: RagSource[] }> {
+  const params = new URLSearchParams();
+  if (query?.trim()) params.set("q", query.trim());
+  if (projectId) params.set("projectId", projectId);
+  const suffix = params.toString() ? `?${params.toString()}` : "";
+  return request(`/memory${suffix}`);
 }

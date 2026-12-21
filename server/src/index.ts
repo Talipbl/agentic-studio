@@ -96,6 +96,18 @@ import {
 } from "./orchestrator.ts";
 import { getOrchestratorSettings, setOrchestratorSettings } from "./settings.ts";
 import { pickWorkspaceFolder } from "./folder-picker.ts";
+import {
+  buildGroundingContext,
+  deleteRagIndex,
+  findRagIndexByRoot,
+  getRagIndex,
+  indexFolder,
+  listRagIndexes,
+  recordMemoryItem,
+  searchMemory,
+  searchRagIndex,
+} from "./rag.ts";
+import { ensureRagSidecar, getRagSidecarHealth, stopRagSidecar } from "./rag-sidecar.ts";
 
 const host = process.env.MAR_HOST ?? "127.0.0.1";
 const port = Number(process.env.MAR_PORT ?? "47821");
@@ -132,13 +144,19 @@ function notFound(c: Context, message: string) {
   return c.json({ error: message }, 404);
 }
 
-app.get("/health", (c) => {
+app.get("/health", async (c) => {
+  const rag = await getRagSidecarHealth();
   return c.json({
     status: "hazir",
     service: "multi-agent-rag",
     database: true,
     dbPath,
     tables: listTables(db),
+    rag: {
+      sidecar: rag.reachable,
+      engine: rag.reachable ? rag.engine ?? "llamaindex-chroma" : "sqlite-fts",
+      embedding: rag.reachable ? rag.embedding ?? "all-MiniLM-L6-v2" : "local",
+    },
   });
 });
 
@@ -340,7 +358,75 @@ app.post("/projects/:id/decisions", async (c) => {
   const summary = typeof body?.summary === "string" ? body.summary : "";
   const sessionId = typeof body?.sessionId === "string" ? body.sessionId : null;
   const decision = addProjectDecision(db, c.req.param("id"), { title, summary, sessionId });
+  recordMemoryItem(db, {
+    kind: "decision",
+    sourceId: decision.id,
+    projectId: decision.projectId,
+    title: decision.title,
+    content: decision.summary,
+  });
   return c.json({ decision }, 201);
+});
+
+app.get("/rag/indexes", (c) => {
+  return c.json({ indexes: listRagIndexes(db) });
+});
+
+app.get("/rag/indexes/by-root", (c) => {
+  const rootPath = c.req.query("path")?.trim() ?? "";
+  if (!rootPath) {
+    throw new HttpError(400, "Klasör yolu gerekli.");
+  }
+  return c.json({ index: findRagIndexByRoot(db, rootPath) });
+});
+
+app.post("/rag/indexes", async (c) => {
+  const body = await c.req.json<{ rootPath?: unknown; label?: unknown }>().catch(() => null);
+  const rootPath = typeof body?.rootPath === "string" ? body.rootPath.trim() : "";
+  if (!rootPath) {
+    throw new HttpError(400, "İndekslenecek klasör seçilmelidir.");
+  }
+  const label = typeof body?.label === "string" ? body.label : undefined;
+  const index = await indexFolder(db, { rootPath, label });
+  return c.json({ index }, 201);
+});
+
+app.post("/rag/indexes/:id/reindex", async (c) => {
+  const existing = getRagIndex(db, c.req.param("id"));
+  if (!existing) {
+    return notFound(c, "İndeks bulunamadı.");
+  }
+  const index = await indexFolder(db, { rootPath: existing.rootPath, label: existing.label });
+  return c.json({ index });
+});
+
+app.delete("/rag/indexes/:id", async (c) => {
+  return (await deleteRagIndex(db, c.req.param("id")))
+    ? c.json({ ok: true })
+    : notFound(c, "İndeks bulunamadı.");
+});
+
+app.post("/rag/search", async (c) => {
+  const body = await c.req
+    .json<{ query?: unknown; indexId?: unknown; rootPath?: unknown; limit?: unknown }>()
+    .catch(() => null);
+  const query = typeof body?.query === "string" ? body.query.trim() : "";
+  if (!query) {
+    throw new HttpError(400, "Arama metni boş olamaz.");
+  }
+  const result = await searchRagIndex(db, {
+    query,
+    indexId: typeof body?.indexId === "string" ? body.indexId : null,
+    rootPath: typeof body?.rootPath === "string" ? body.rootPath : null,
+    limit: typeof body?.limit === "number" ? body.limit : 6,
+  });
+  return c.json(result);
+});
+
+app.get("/memory", (c) => {
+  const query = c.req.query("q")?.trim() ?? "";
+  const projectId = c.req.query("projectId")?.trim() || null;
+  return c.json({ items: searchMemory(db, { query: query || "bellek", projectId, limit: 8 }) });
 });
 
 app.delete("/projects/:id/decisions/:decisionId", (c) => {
@@ -655,6 +741,14 @@ app.get("/orchestrator/inventory", async (c) => {
   return c.json(await buildInventory(db));
 });
 
+function readRagFields(body: Record<string, unknown> | { ragEnabled?: unknown; ragIndexId?: unknown } | null) {
+  return {
+    ragEnabled: body?.ragEnabled === false ? false : true,
+    ragIndexId:
+      typeof body?.ragIndexId === "string" && body.ragIndexId.trim() ? body.ragIndexId.trim() : null,
+  };
+}
+
 function readManagerFields(body: {
   managerMode?: unknown;
   managerProviderId?: unknown;
@@ -707,6 +801,7 @@ app.post("/orchestrator/plan", async (c) => {
       presetId,
       projectId,
       ...readManagerFields(body),
+      ...readRagFields(body),
     });
     return c.json(result);
   } catch (error) {
@@ -754,6 +849,7 @@ app.post("/orchestrator/execute", async (c) => {
           presetId,
           projectId,
           ...readManagerFields(body),
+          ...readRagFields(body),
         })
       ).plan;
     } catch (error) {
@@ -770,7 +866,7 @@ app.post("/orchestrator/execute", async (c) => {
 
     await executeOrchestration(
       db,
-      { plan, workspaceDir, projectId, signal: c.req.raw.signal },
+      { plan, workspaceDir, projectId, signal: c.req.raw.signal, ...readRagFields(body) },
       async (event) => {
         await send(event as unknown as Record<string, unknown>);
       },
@@ -844,9 +940,10 @@ app.post("/orchestrator/run-node", async (c) => {
         workspaceDir,
         projectId,
         signal: c.req.raw.signal,
+        ...readRagFields(body),
       },
-      async (ev) => {
-        await send(ev as unknown as Record<string, unknown>);
+    async (ev) => {
+      await send(ev as unknown as Record<string, unknown>);
       },
     );
   });
@@ -919,6 +1016,7 @@ app.post("/orchestrator/intervene", async (c) => {
       presetId,
       projectId,
       ...readManagerFields(body),
+      ...readRagFields(body),
     });
   } catch (error) {
     throw new HttpError(
@@ -940,6 +1038,7 @@ app.post("/orchestrator/intervene", async (c) => {
         signal: c.req.raw.signal,
         priorSteps,
         interventionNote: planned.evaluationNote,
+        ...readRagFields(body),
       },
       async (event) => {
         await send(event as unknown as Record<string, unknown>);
@@ -973,6 +1072,8 @@ type SendBody = {
   cliToolId?: unknown;
   cliModel?: unknown;
   workspaceDir?: unknown;
+  ragEnabled?: unknown;
+  ragIndexId?: unknown;
 };
 
 const MAX_TOOL_ROUNDS = 8;
@@ -1009,6 +1110,15 @@ app.post("/chats/:id/messages", async (c) => {
     appendMessage(db, chatId, "user", content, null);
     touchChat(db, chatId, null, label, content, null);
 
+    const ragFields = readRagFields(body);
+    const grounding = await buildGroundingContext(db, {
+      query: content,
+      workspaceDir,
+      ragEnabled: ragFields.ragEnabled,
+      ragIndexId: ragFields.ragIndexId,
+    });
+    const cliPrompt = grounding.text ? `${grounding.text}\n\n---\n\n${content}` : content;
+
     return streamSSE(c, async (stream) => {
       const send = (payload: Record<string, unknown>) =>
         stream.writeSSE({ data: JSON.stringify(payload) });
@@ -1016,7 +1126,7 @@ app.post("/chats/:id/messages", async (c) => {
       let answer = "";
       try {
         for await (const event of adapter.run({
-          prompt: content,
+          prompt: cliPrompt,
           workspaceDir,
           model: cliModel,
           signal: c.req.raw.signal,
@@ -1032,7 +1142,15 @@ app.post("/chats/:id/messages", async (c) => {
 
         const saved = appendMessage(db, chatId, "assistant", answer.trim() || "(Çıktı yok)", label);
         touchChat(db, chatId, null, label, undefined, null);
-        await send({ type: "done", message: saved });
+        if (answer.trim()) {
+          recordMemoryItem(db, {
+            kind: "chat",
+            sourceId: chatId,
+            title: content.slice(0, 120),
+            content: answer.trim().slice(0, 2000),
+          });
+        }
+        await send({ type: "done", message: saved, sources: grounding.sources });
       } catch (error) {
         if (c.req.raw.signal.aborted) {
           return;
@@ -1065,9 +1183,20 @@ app.post("/chats/:id/messages", async (c) => {
   appendMessage(db, chatId, "user", content, null);
   touchChat(db, chatId, providerId, model, content, agent?.id ?? null);
 
+  const ragFields = readRagFields(body);
+  const grounding = await buildGroundingContext(db, {
+    query: content,
+    workspaceDir,
+    ragEnabled: ragFields.ragEnabled,
+    ragIndexId: ragFields.ragIndexId,
+  });
+
   const history: ChatTurn[] = [];
   if (agent?.systemPrompt) {
     history.push({ role: "system", content: agent.systemPrompt });
+  }
+  if (grounding.text) {
+    history.push({ role: "system", content: grounding.text });
   }
   for (const message of listMessages(db, chatId)) {
     history.push({ role: message.role, content: message.content });
@@ -1172,7 +1301,15 @@ app.post("/chats/:id/messages", async (c) => {
       const authorLabel = agent ? `${agent.name} · ${model}` : model;
       const saved = appendMessage(db, chatId, "assistant", fullAnswer, authorLabel);
       touchChat(db, chatId, providerId, model, undefined, agent?.id ?? null);
-      await send({ type: "done", message: saved });
+      if (fullAnswer.trim()) {
+        recordMemoryItem(db, {
+          kind: "chat",
+          sourceId: chatId,
+          title: content.slice(0, 120),
+          content: fullAnswer.trim().slice(0, 2000),
+        });
+      }
+      await send({ type: "done", message: saved, sources: grounding.sources });
     } catch (error) {
       if (c.req.raw.signal.aborted) {
         return;
@@ -1191,10 +1328,14 @@ const server = serve(
   },
   (info) => {
     console.log(`Arka uç hazır: http://${info.address}:${info.port}`);
+    void ensureRagSidecar().then((ok) => {
+      console.log(ok ? "Python RAG yan servisi hazır: http://127.0.0.1:47822" : "Python RAG yok; Node SQLite FTS kullanılacak.");
+    });
   },
 );
 
 function shutdown() {
+  stopRagSidecar();
   server.close();
   db.close();
   process.exit(0);

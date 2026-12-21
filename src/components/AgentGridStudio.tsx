@@ -28,6 +28,7 @@ import {
   type PriorStepContext,
   type Project,
   type ProjectDecision,
+  type RagSource,
   type StepTargetType,
   type TaskDomain,
   type TaskEvaluation,
@@ -44,7 +45,8 @@ export type SecondaryView =
   | "providers"
   | "cli-tools"
   | "compare"
-  | "workflows";
+  | "workflows"
+  | "rag";
 
 type Props = {
   agents: Agent[];
@@ -105,6 +107,7 @@ type TaskChatMsg = {
   role: "user" | "agent";
   time: string;
   text: string;
+  sources?: RagSource[];
 };
 
 type StudioTask = {
@@ -405,6 +408,8 @@ export function AgentGridStudio({
   const [dialog, setDialog] = useState<StudioDialog | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [ragEnabled, setRagEnabled] = useState(true);
+  const pendingRagSourcesRef = useRef<RagSource[]>([]);
   const isDesktop = useMemo(() => isTauriRuntime(), []);
 
   const pushToast = useCallback((type: ToastItem["type"], text: string) => {
@@ -852,6 +857,7 @@ export function AgentGridStudio({
         workspaceDir: workspaceDir.trim() || undefined,
         presetId: activeTask.presetId || null,
         projectId: activeTask.projectId ?? null,
+        ragEnabled,
         ...managerRequestFromKey(activeTask.orchestratorModelKey),
       });
       const { nextNodes, nextEdges } = buildGraphFromPlan(taskId, res.plan);
@@ -893,6 +899,25 @@ export function AgentGridStudio({
     if (ev.type === "run_started") {
       activeRunIdRef.current = ev.runId;
       setActiveRunId(ev.runId);
+      pendingRagSourcesRef.current = [];
+    } else if (ev.type === "rag_context") {
+      pendingRagSourcesRef.current = ev.sources;
+      const fileSources = ev.sources.filter((source) => source.kind === "file");
+      if (fileSources.length > 0) {
+        updateTask(taskId, (t) => ({
+          ...t,
+          chatMessages: [
+            ...t.chatMessages,
+            {
+              sender: "RAG",
+              role: "agent",
+              time: nowShort(),
+              text: `${ev.indexLabel ?? "Klasör"} kaynağından ${fileSources.length} parça getirildi.`,
+              sources: ev.sources,
+            },
+          ],
+        }));
+      }
     } else if (ev.type === "manager_intervention") {
       updateTask(taskId, (t) => ({
         ...t,
@@ -1211,6 +1236,7 @@ export function AgentGridStudio({
                   role: "agent",
                   time: nowShort(),
                   text: ev.finalOutput,
+                  sources: pendingRagSourcesRef.current,
                 },
               ]
             : t.chatMessages,
@@ -1297,6 +1323,7 @@ export function AgentGridStudio({
           workspaceDir: workspaceDir.trim() || undefined,
           presetId: activeTask.presetId || null,
           projectId: activeTask.projectId ?? null,
+          ragEnabled,
           ...managerRequestFromKey(activeTask.orchestratorModelKey),
         },
         (ev) => handleOrchestrationEvent(taskId, ev),
@@ -1381,12 +1408,14 @@ export function AgentGridStudio({
               plan: explicitPlan,
               workspaceDir: workspaceDir.trim() || undefined,
               projectId: activeTask.projectId ?? null,
+              ragEnabled,
             }
           : {
               task: text,
               workspaceDir: workspaceDir.trim() || undefined,
               presetId: activeTask.presetId || null,
               projectId: activeTask.projectId ?? null,
+              ragEnabled,
               ...managerRequestFromKey(activeTask.orchestratorModelKey),
             },
         (ev) => handleOrchestrationEvent(taskId, ev),
@@ -1623,6 +1652,7 @@ export function AgentGridStudio({
           upstreamOutputs,
           workspaceDir: workspaceDir.trim() || undefined,
           projectId: activeTask.projectId ?? null,
+          ragEnabled,
         },
         (ev) => {
           if (ev.type === "start") {
@@ -2556,6 +2586,13 @@ export function AgentGridStudio({
                 onClick={() => onChangeSecondaryView(secondaryView === "compare" ? null : "compare")}
               >
                 Karşılaştır
+              </button>
+              <button
+                type="button"
+                className={secondaryView === "rag" ? "sidebar-mini-btn active" : "sidebar-mini-btn"}
+                onClick={() => onChangeSecondaryView(secondaryView === "rag" ? null : "rag")}
+              >
+                RAG
               </button>
             </div>
 
@@ -3619,6 +3656,18 @@ export function AgentGridStudio({
                         </span>
                       </div>
                       <div style={{ whiteSpace: "pre-wrap" }}>{m.text}</div>
+                      {m.sources && m.sources.length > 0 && (
+                        <div className="rag-source-list">
+                          {m.sources
+                            .filter((source) => source.kind === "file")
+                            .map((source, sourceIdx) => (
+                              <span key={`${source.path}-${sourceIdx}`} className="rag-source-chip" title={source.snippet}>
+                                {source.path}
+                                {source.startLine ? `:${source.startLine}-${source.endLine}` : ""}
+                              </span>
+                            ))}
+                        </div>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -3681,6 +3730,15 @@ export function AgentGridStudio({
                     disabled={Boolean(runningTaskId)}
                     onChange={onWorkspaceChange}
                   />
+                  <label className="rag-toggle" title="Yanıtları seçilen klasör ve kısa belleğe göre üret">
+                    <input
+                      type="checkbox"
+                      checked={ragEnabled}
+                      disabled={Boolean(runningTaskId)}
+                      onChange={(e) => setRagEnabled(e.target.checked)}
+                    />
+                    Bu klasöre göre yanıtla
+                  </label>
                 </div>
                 <div className="task-chat-panel-composer-row" style={{ justifyContent: "flex-end" }}>
                   <span className="composer-hint">Enter: gönder · Shift+Enter: satır</span>
