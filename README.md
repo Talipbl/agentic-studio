@@ -40,3 +40,18 @@ npm run rag:setup
 ```
 
 Yan servisi elle başlatmak için: `npm run rag`. Üretim LLM çağrıları Node tarafında kalır; Python yalnızca ingest ve retrieve yapar.
+
+## Docker ile Çalıştırma (server + rag + frontend)
+
+Tüm yığını (`rag`, `server` ve Tauri React/Vite `frontend`) tek komutla ayağa kaldırmak için:
+
+```bash
+cp .env.example .env # isteğe bağlı port/workspace özelleştirmesi
+docker compose up --build -d
+```
+
+- Arayüz (Tauri frontend): `http://localhost:1420` (Nginx üzerinden `/api/*` → `server:47821`)
+- Node API sunucusu: `http://localhost:47821/health`
+- Python RAG servisi: `http://localhost:47822/health`
+
+Durdurmak için `docker compose down` (veriler `server-data`, `rag-data`, `rag-cache` volume'larında kalıcıdır).

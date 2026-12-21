@@ -65,16 +65,44 @@ const PRIORITY_LABELS: Record<TodoPriority, string> = {
   high: "Yüksek",
 };
 
+const CALENDAR_KIND_LABELS: Record<CalendarSourceKind, string> = {
+  ics_url: "ICS URL",
+  ics_file: "Yerel .ics",
+  manual: "Yerel Takvim",
+};
+
+const CHAT_STARTER_PROMPTS = [
+  "Proje sunumu Cuma 14:00'te diye not kaydet ve sunum slaytlarını hazırla diye yapılacak ekle.",
+  "Açık yapılacaklarımı önceliğe göre özetle.",
+  "Yaklaşan takvim etkinliklerim neler?",
+];
+
+function formatDateTime(raw: string | null | undefined): string {
+  if (!raw) return "—";
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  return d.toLocaleString("tr-TR", {
+    day: "2-digit",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
   const [tab, setTab] = useState<TabId>("chat");
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
 
   // Notes state
   const [notes, setNotes] = useState<AssistantNote[]>([]);
   const [noteQuery, setNoteQuery] = useState("");
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [noteTitle, setNoteTitle] = useState("");
   const [noteContent, setNoteContent] = useState("");
   const [noteTags, setNoteTags] = useState("");
+  const [savingNote, setSavingNote] = useState(false);
 
   // Todos state
   const [todos, setTodos] = useState<AssistantTodo[]>([]);
@@ -83,13 +111,16 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
   const [todoNotes, setTodoNotes] = useState("");
   const [todoPriority, setTodoPriority] = useState<TodoPriority>("normal");
   const [todoDueAt, setTodoDueAt] = useState("");
+  const [savingTodo, setSavingTodo] = useState(false);
 
   // Recurring state
   const [recurring, setRecurring] = useState<AssistantRecurringTask[]>([]);
+  const [editingRecId, setEditingRecId] = useState<string | null>(null);
   const [recTitle, setRecTitle] = useState("");
   const [recDesc, setRecDesc] = useState("");
   const [recSchedule, setRecSchedule] = useState<RecurringSchedule>("daily");
   const [recTime, setRecTime] = useState("09:00");
+  const [savingRec, setSavingRec] = useState(false);
 
   // Calendar state
   const [calSources, setCalSources] = useState<CalendarSource[]>([]);
@@ -98,6 +129,7 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
   const [calName, setCalName] = useState("");
   const [calKind, setCalKind] = useState<CalendarSourceKind>("ics_url");
   const [calUri, setCalUri] = useState("");
+  const [syncingCalId, setSyncingCalId] = useState<string | null>(null);
   const [evTitle, setEvTitle] = useState("");
   const [evStart, setEvStart] = useState(() => {
     const d = new Date(Date.now() + 3600_000);
@@ -118,6 +150,7 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
   const [chatBusy, setChatBusy] = useState(false);
   const [pendingApproval, setPendingApproval] = useState<ApprovalRequest | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!selectedModelKey && providerModels.length > 0) {
@@ -126,6 +159,16 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
       setSelectedModelKey(modelOptions[0].key);
     }
   }, [modelOptions, providerModels, selectedModelKey]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 3800);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [bubbles.length]);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -151,31 +194,67 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
     void refreshAll();
   }, [refreshAll]);
 
-  /* ---- Notes actions ---- */
-  async function handleAddNote(e: React.FormEvent) {
-    e.preventDefault();
-    if (!noteContent.trim() && !noteTitle.trim()) return;
+  async function handleManualRefresh() {
+    setRefreshing(true);
     setError(null);
     try {
-      await createAssistantNote({
-        title: noteTitle.trim() || undefined,
-        content: noteContent.trim() || noteTitle.trim(),
-        tags: noteTags,
-      });
-      setNoteTitle("");
-      setNoteContent("");
-      setNoteTags("");
+      await refreshAll();
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
+  /* ---- Notes actions ---- */
+  function resetNoteForm() {
+    setEditingNoteId(null);
+    setNoteTitle("");
+    setNoteContent("");
+    setNoteTags("");
+  }
+
+  function startEditNote(note: AssistantNote) {
+    setEditingNoteId(note.id);
+    setNoteTitle(note.title);
+    setNoteContent(note.content);
+    setNoteTags(note.tags.join(", "));
+  }
+
+  async function handleSaveNote(e: React.FormEvent) {
+    e.preventDefault();
+    if ((!noteContent.trim() && !noteTitle.trim()) || savingNote) return;
+    setError(null);
+    setSavingNote(true);
+    try {
+      if (editingNoteId) {
+        await updateAssistantNote(editingNoteId, {
+          title: noteTitle.trim() || "Başlıksız Not",
+          content: noteContent.trim() || noteTitle.trim(),
+          tags: noteTags,
+        });
+        setNotice("Not güncellendi.");
+      } else {
+        await createAssistantNote({
+          title: noteTitle.trim() || undefined,
+          content: noteContent.trim() || noteTitle.trim(),
+          tags: noteTags,
+        });
+        setNotice("Not kaydedildi.");
+      }
+      resetNoteForm();
       await refreshAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Not kaydedilemedi.");
+    } finally {
+      setSavingNote(false);
     }
   }
 
   /* ---- Todos actions ---- */
   async function handleAddTodo(e: React.FormEvent) {
     e.preventDefault();
-    if (!todoTitle.trim()) return;
+    if (!todoTitle.trim() || savingTodo) return;
     setError(null);
+    setSavingTodo(true);
     try {
       await createAssistantTodo({
         title: todoTitle.trim(),
@@ -186,29 +265,61 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
       setTodoTitle("");
       setTodoNotes("");
       setTodoDueAt("");
+      setNotice("Yapılacak eklendi.");
       await refreshAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Yapılacak eklenemedi.");
+    } finally {
+      setSavingTodo(false);
     }
   }
 
   /* ---- Recurring actions ---- */
-  async function handleAddRecurring(e: React.FormEvent) {
+  function resetRecForm() {
+    setEditingRecId(null);
+    setRecTitle("");
+    setRecDesc("");
+    setRecSchedule("daily");
+    setRecTime("09:00");
+  }
+
+  function startEditRec(task: AssistantRecurringTask) {
+    setEditingRecId(task.id);
+    setRecTitle(task.title);
+    setRecDesc(task.description);
+    setRecSchedule(task.schedule);
+    setRecTime(task.timeOfDay);
+  }
+
+  async function handleSaveRecurring(e: React.FormEvent) {
     e.preventDefault();
-    if (!recTitle.trim()) return;
+    if (!recTitle.trim() || savingRec) return;
     setError(null);
+    setSavingRec(true);
     try {
-      await createRecurringTask({
-        title: recTitle.trim(),
-        description: recDesc.trim(),
-        schedule: recSchedule,
-        timeOfDay: recTime,
-      });
-      setRecTitle("");
-      setRecDesc("");
+      if (editingRecId) {
+        await updateRecurringTask(editingRecId, {
+          title: recTitle.trim(),
+          description: recDesc.trim(),
+          schedule: recSchedule,
+          timeOfDay: recTime,
+        });
+        setNotice("Tekrarlayan görev güncellendi.");
+      } else {
+        await createRecurringTask({
+          title: recTitle.trim(),
+          description: recDesc.trim(),
+          schedule: recSchedule,
+          timeOfDay: recTime,
+        });
+        setNotice("Tekrarlayan görev eklendi.");
+      }
+      resetRecForm();
       await refreshAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Tekrarlayan görev eklenemedi.");
+      setError(err instanceof Error ? err.message : "Tekrarlayan görev kaydedilemedi.");
+    } finally {
+      setSavingRec(false);
     }
   }
 
@@ -217,16 +328,31 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
     e.preventDefault();
     setError(null);
     try {
-      await createCalendarSource({
+      const res = await createCalendarSource({
         name: calName.trim() || (calKind === "manual" ? "Yerel Takvim" : "Takvim"),
         kind: calKind,
         sourceUri: calKind === "manual" ? "" : calUri.trim(),
       });
       setCalName("");
       setCalUri("");
+      setNotice(`"${res.source.name}" bağlandı (${res.imported} etkinlik içe aktarıldı).`);
       await refreshAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Takvim bağlanamadı.");
+    }
+  }
+
+  async function handleSyncSource(id: string) {
+    setSyncingCalId(id);
+    setError(null);
+    try {
+      const res = await syncCalendarSource(id);
+      setNotice(`"${res.source.name}" eşitlendi (${res.imported} etkinlik).`);
+      await refreshAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Takvim eşitlenemedi.");
+    } finally {
+      setSyncingCalId(null);
     }
   }
 
@@ -242,6 +368,7 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
       });
       setEvTitle("");
       setEvLocation("");
+      setNotice("Etkinlik eklendi.");
       await refreshAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Etkinlik eklenemedi.");
@@ -257,6 +384,12 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
     setChatBusy(false);
   }
 
+  function stopChat() {
+    abortRef.current?.abort();
+    setChatBusy(false);
+    setPendingApproval(null);
+  }
+
   async function handleSendChat(e: React.FormEvent) {
     e.preventDefault();
     const text = chatInput.trim();
@@ -264,7 +397,9 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
 
     const chosen = modelOptions.find((m) => m.key === selectedModelKey);
     if (!chosen) {
-      setError("Asistan sohbeti için önce bir model seçin (Sağlayıcılar panelinden Ollama veya API ekleyin).");
+      setError(
+        "Asistan sohbeti için önce bir model seçin (Sağlayıcılar panelinden Ollama veya API ekleyin).",
+      );
       return;
     }
 
@@ -377,32 +512,32 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
   const openTodoCount = todos.filter((t) => t.status === "open").length;
 
   return (
-    <div className="panel" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      <div>
-        <h2 style={{ margin: 0 }}>Kişisel Asistan</h2>
-        <p className="small muted" style={{ margin: "4px 0 0" }}>
-          Notlar, yapılacaklar, tekrarlayan görevler, isteğe bağlı takvim ve bellek araçları.
-          Asistan ajanı bu araçları sohbette doğrudan kullanabilir.
-        </p>
+    <section className="ast-page">
+      <div className="cli-page-head">
+        <div className="cli-head-info">
+          <div className="cli-head-title-row">
+            <h2>Kişisel Asistan</h2>
+            <span className="agents-count-pill">{notes.length} not</span>
+            <span className="agents-count-pill">{openTodoCount} açık görev</span>
+          </div>
+          <p className="muted small">
+            Notlar, yapılacaklar, tekrarlayan görevler ve isteğe bağlı takvim entegrasyonu. Asistan ajanı bu araçları sohbette doğrudan kullanabilir.
+          </p>
+        </div>
+        <div className="cli-head-actions">
+          <button
+            type="button"
+            className="studio-btn"
+            disabled={refreshing}
+            onClick={() => void handleManualRefresh()}
+          >
+            {refreshing ? "Yenileniyor…" : "⟳ Yenile"}
+          </button>
+        </div>
       </div>
 
-      {error && (
-        <div
-          className="small"
-          style={{
-            padding: "8px 12px",
-            borderRadius: 8,
-            background: "rgba(239, 68, 68, 0.14)",
-            border: "1px solid rgba(239, 68, 68, 0.35)",
-            color: "#fca5a5",
-          }}
-        >
-          {error}
-        </div>
-      )}
-
       {/* Tab bar */}
-      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+      <div className="cli-filter-strip" role="tablist" aria-label="Asistan sekmeleri">
         {(
           [
             ["chat", "Asistan Sohbeti"],
@@ -415,7 +550,9 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
           <button
             key={id}
             type="button"
-            className={tab === id ? "studio-btn primary" : "studio-btn"}
+            role="tab"
+            aria-selected={tab === id}
+            className={tab === id ? "cli-filter-pill active" : "cli-filter-pill"}
             onClick={() => setTab(id)}
           >
             {label}
@@ -423,218 +560,277 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
         ))}
       </div>
 
+      {notice && (
+        <div className="agents-notice-banner" role="status">
+          <span>✓ {notice}</span>
+          <button type="button" className="icon-btn" onClick={() => setNotice(null)} title="Kapat">
+            ×
+          </button>
+        </div>
+      )}
+      {error && (
+        <div className="agents-error-banner" role="alert">
+          <span>{error}</span>
+          <button type="button" className="icon-btn" onClick={() => setError(null)} title="Kapat">
+            ×
+          </button>
+        </div>
+      )}
+
       {/* TAB: ASSISTANT CHAT */}
       {tab === "chat" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-            <label className="small muted">Model:</label>
-            <select
-              value={selectedModelKey}
-              onChange={(e) => setSelectedModelKey(e.target.value)}
-              style={{ minWidth: 240 }}
-            >
-              {modelOptions.length === 0 && <option value="">Model bulunamadı</option>}
-              {providerModels.map((m) => (
-                <option key={m.key} value={m.key}>
-                  {m.label} (Araç destekli)
-                </option>
-              ))}
-              {modelOptions
-                .filter((m) => m.providerId.startsWith("cli:"))
-                .map((m) => (
+        <div className="ast-chat-card">
+          <div className="ast-chat-toolbar">
+            <div className="ast-model-picker">
+              <label className="agent-field-label" htmlFor="ast-model-select">
+                Model
+              </label>
+              <select
+                id="ast-model-select"
+                className="studio-select ast-model-select"
+                value={selectedModelKey}
+                onChange={(e) => setSelectedModelKey(e.target.value)}
+                disabled={chatBusy}
+              >
+                {modelOptions.length === 0 && <option value="">Model bulunamadı</option>}
+                {providerModels.map((m) => (
                   <option key={m.key} value={m.key}>
-                    {m.label} (CLI)
+                    {m.label} (Araç destekli)
                   </option>
                 ))}
-            </select>
+                {modelOptions
+                  .filter((m) => m.providerId.startsWith("cli:"))
+                  .map((m) => (
+                    <option key={m.key} value={m.key}>
+                      {m.label} (CLI)
+                    </option>
+                  ))}
+              </select>
+            </div>
             <button type="button" className="studio-btn" onClick={startNewChat}>
-              Yeni Sohbet
+              + Yeni Sohbet
             </button>
           </div>
 
-          <div
-            style={{
-              minHeight: 260,
-              maxHeight: 420,
-              overflowY: "auto",
-              padding: 12,
-              borderRadius: 10,
-              border: "1px solid var(--border, #2a2f3a)",
-              background: "rgba(0,0,0,0.2)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 8,
-            }}
-          >
+          <div className="ast-chat-log">
             {bubbles.length === 0 ? (
-              <div className="small muted">
-                Örnek istemler:
-                <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
-                  <li>&ldquo;Proje sunumu Cuma 14:00&apos;te diye not kaydet ve sunum slaytlarını hazırla diye yapılacak ekle.&rdquo;</li>
-                  <li>&ldquo;Yeni sohbet aç → Sunumla ilgili ne kaydetmiştim?&rdquo;</li>
-                  <li>&ldquo;Yaklaşan takvim etkinliklerim neler?&rdquo;</li>
-                </ul>
+              <div className="ast-chat-empty">
+                <div className="agents-empty-title">Asistanla sohbete başlayın</div>
+                <p className="muted small">
+                  Not kaydetme, yapılacak ekleme veya takvim sorgulama için doğrudan yazabilir ya da aşağıdaki örneklerden birini seçebilirsiniz.
+                </p>
+                <div className="ast-starter-list">
+                  {CHAT_STARTER_PROMPTS.map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      className="quick-prompt-chip"
+                      onClick={() => setChatInput(prompt)}
+                    >
+                      ✦ {prompt}
+                    </button>
+                  ))}
+                </div>
               </div>
             ) : (
               bubbles.map((b) => (
-                <div
-                  key={b.id}
-                  style={{
-                    alignSelf: b.role === "user" ? "flex-end" : "flex-start",
-                    maxWidth: "88%",
-                    padding: "8px 12px",
-                    borderRadius: 10,
-                    fontSize: b.role === "tool" ? 12 : 13,
-                    whiteSpace: "pre-wrap",
-                    background:
-                      b.role === "user"
-                        ? "rgba(59, 130, 246, 0.22)"
-                        : b.role === "tool"
-                          ? "rgba(16, 185, 129, 0.12)"
-                          : "rgba(255, 255, 255, 0.05)",
-                    border:
-                      b.role === "tool"
-                        ? "1px solid rgba(16, 185, 129, 0.35)"
-                        : "1px solid rgba(255, 255, 255, 0.08)",
-                  }}
-                >
-                  {b.role === "tool" ? (
-                    <span>
-                      <strong>[{b.toolName}]</strong> {b.text}
-                    </span>
-                  ) : (
-                    b.text || (chatBusy ? "…" : "")
-                  )}
+                <div key={b.id} className={`ast-bubble-row role-${b.role}`}>
+                  <div className={`ast-bubble role-${b.role}`}>
+                    {b.role === "tool" ? (
+                      <span>
+                        <strong>[{b.toolName}]</strong> {b.text}
+                      </span>
+                    ) : (
+                      b.text || (chatBusy ? "Yanıt üretiliyor…" : "")
+                    )}
+                  </div>
                 </div>
               ))
             )}
+            <div ref={chatEndRef} />
           </div>
 
           {pendingApproval && (
-            <div
-              style={{
-                padding: 10,
-                borderRadius: 8,
-                border: "1px solid rgba(245, 158, 11, 0.45)",
-                background: "rgba(245, 158, 11, 0.12)",
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: 10,
-              }}
-            >
-              <span className="small">Onay bekleniyor: {pendingApproval.summary}</span>
-              <div style={{ display: "flex", gap: 6 }}>
-                <button type="button" className="studio-btn primary" onClick={() => void handleApproval(true)}>
+            <div className="notif-approval-card">
+              <div className="notif-approval-summary">
+                <strong>Onay bekleniyor:</strong> {pendingApproval.summary}
+              </div>
+              <div className="notif-approval-actions">
+                <button
+                  type="button"
+                  className="studio-btn primary notif-action-btn"
+                  onClick={() => void handleApproval(true)}
+                >
                   Onayla
                 </button>
-                <button type="button" className="studio-btn" onClick={() => void handleApproval(false)}>
+                <button
+                  type="button"
+                  className="studio-btn danger-btn notif-action-btn"
+                  onClick={() => void handleApproval(false)}
+                >
                   Reddet
                 </button>
               </div>
             </div>
           )}
 
-          <form onSubmit={(e) => void handleSendChat(e)} style={{ display: "flex", gap: 8 }}>
+          <form className="ast-chat-composer" onSubmit={(e) => void handleSendChat(e)}>
             <input
               type="text"
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
               placeholder="Asistana yazın (not kaydet, yapılacak ekle, hatırla, takvime bak)..."
-              style={{ flex: 1 }}
               disabled={chatBusy}
             />
-            <button type="submit" className="studio-btn primary" disabled={chatBusy || !chatInput.trim()}>
-              {chatBusy ? "Yanıtlanıyor..." : "Gönder"}
-            </button>
+            {chatBusy ? (
+              <button type="button" className="studio-btn danger-btn" onClick={stopChat}>
+                ■ Durdur
+              </button>
+            ) : (
+              <button type="submit" className="studio-btn primary" disabled={!chatInput.trim()}>
+                Gönder
+              </button>
+            )}
           </form>
         </div>
       )}
 
       {/* TAB: NOTES */}
       {tab === "notes" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <form onSubmit={(e) => void handleAddNote(e)} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ display: "flex", gap: 8 }}>
-              <input
-                type="text"
-                value={noteTitle}
-                onChange={(e) => setNoteTitle(e.target.value)}
-                placeholder="Not başlığı"
-                style={{ flex: 1 }}
-              />
-              <input
-                type="text"
-                value={noteTags}
-                onChange={(e) => setNoteTags(e.target.value)}
-                placeholder="Etiketler (virgülle)"
-                style={{ width: 200 }}
-              />
+        <div className="ast-section-stack">
+          <form className="ast-form-card" onSubmit={(e) => void handleSaveNote(e)}>
+            <div className="wf-section-head">
+              <h3>{editingNoteId ? "Notu Düzenle" : "Yeni Not"}</h3>
+              {editingNoteId && (
+                <button type="button" className="studio-btn wf-mini-btn" onClick={resetNoteForm}>
+                  İptal
+                </button>
+              )}
             </div>
-            <textarea
-              rows={3}
-              value={noteContent}
-              onChange={(e) => setNoteContent(e.target.value)}
-              placeholder="Not içeriği..."
-            />
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <input
-                type="text"
-                value={noteQuery}
-                onChange={(e) => setNoteQuery(e.target.value)}
-                placeholder="Notlarda ara..."
-                style={{ width: 240 }}
+            <div className="agent-form-grid">
+              <label className="agent-field">
+                <span className="agent-field-label">Başlık</span>
+                <input
+                  type="text"
+                  value={noteTitle}
+                  onChange={(e) => setNoteTitle(e.target.value)}
+                  placeholder="Not başlığı"
+                />
+              </label>
+              <label className="agent-field">
+                <span className="agent-field-label">Etiketler (virgülle)</span>
+                <input
+                  type="text"
+                  value={noteTags}
+                  onChange={(e) => setNoteTags(e.target.value)}
+                  placeholder="sunum, mimari, önemli"
+                />
+              </label>
+            </div>
+            <label className="agent-field">
+              <span className="agent-field-label">İçerik</span>
+              <textarea
+                rows={3}
+                value={noteContent}
+                onChange={(e) => setNoteContent(e.target.value)}
+                placeholder="Not içeriğini yazın..."
               />
-              <button type="submit" className="studio-btn primary">
-                Not Kaydet
+            </label>
+            <div className="ast-form-foot">
+              <button
+                type="submit"
+                className="studio-btn primary"
+                disabled={savingNote || (!noteTitle.trim() && !noteContent.trim())}
+              >
+                {savingNote
+                  ? "Kaydediliyor…"
+                  : editingNoteId
+                    ? "Notu Güncelle"
+                    : "Not Kaydet"}
               </button>
             </div>
           </form>
 
-          {notes.length === 0 ? (
-            <p className="small muted">Henüz not yok.</p>
-          ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {notes.map((n) => (
-                <div
-                  key={n.id}
-                  style={{
-                    padding: 10,
-                    borderRadius: 8,
-                    border: "1px solid var(--border, #2a2f3a)",
-                    background: "rgba(255,255,255,0.03)",
-                  }}
+          <div className="ast-list-bar">
+            <h3>Kayıtlı Notlar ({notes.length})</h3>
+            <div className="agents-search-wrap">
+              <input
+                type="text"
+                className="agents-search-input"
+                value={noteQuery}
+                onChange={(e) => setNoteQuery(e.target.value)}
+                placeholder="Notlarda ara..."
+              />
+              {noteQuery && (
+                <button
+                  type="button"
+                  className="task-search-clear"
+                  title="Aramayı temizle"
+                  onClick={() => setNoteQuery("")}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                    <strong>
+                  ×
+                </button>
+              )}
+            </div>
+          </div>
+
+          {notes.length === 0 ? (
+            <div className="agents-empty-state">
+              <div className="agents-empty-title">Henüz not yok</div>
+              <p className="muted small">
+                Yukarıdaki formdan veya Asistan Sohbeti üzerinden hızlıca not ekleyebilirsiniz.
+              </p>
+            </div>
+          ) : (
+            <div className="ast-notes-grid">
+              {notes.map((n) => (
+                <article
+                  key={n.id}
+                  className={n.pinned ? "ast-note-card pinned" : "ast-note-card"}
+                >
+                  <div className="ast-note-head">
+                    <strong className="ast-note-title">
                       {n.pinned ? "📌 " : ""}
                       {n.title}
                     </strong>
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <button
-                        type="button"
-                        className="studio-btn"
-                        onClick={() => void updateAssistantNote(n.id, { pinned: !n.pinned }).then(refreshAll)}
-                      >
-                        {n.pinned ? "Sabitlemeyi Kaldır" : "Sabitle"}
-                      </button>
-                      <button
-                        type="button"
-                        className="studio-btn"
-                        onClick={() => void deleteAssistantNote(n.id).then(refreshAll)}
-                      >
-                        Sil
-                      </button>
+                    <span className="small muted">{formatDateTime(n.updatedAt)}</span>
+                  </div>
+                  <p className="ast-note-body">{n.content}</p>
+                  {n.tags.length > 0 && (
+                    <div className="ast-tag-list">
+                      {n.tags.map((tag) => (
+                        <span key={tag} className="agent-tool-chip">
+                          #{tag}
+                        </span>
+                      ))}
                     </div>
+                  )}
+                  <div className="ast-card-actions">
+                    <button
+                      type="button"
+                      className="studio-btn wf-mini-btn"
+                      onClick={() =>
+                        void updateAssistantNote(n.id, { pinned: !n.pinned }).then(refreshAll)
+                      }
+                    >
+                      {n.pinned ? "Sabitlemeyi Kaldır" : "Sabitle"}
+                    </button>
+                    <button
+                      type="button"
+                      className="studio-btn wf-mini-btn"
+                      onClick={() => startEditNote(n)}
+                    >
+                      Düzenle
+                    </button>
+                    <button
+                      type="button"
+                      className="studio-btn danger-btn wf-mini-btn agent-delete-btn"
+                      onClick={() => void deleteAssistantNote(n.id).then(refreshAll)}
+                    >
+                      Sil
+                    </button>
                   </div>
-                  <p className="small" style={{ margin: "6px 0 4px", whiteSpace: "pre-wrap" }}>
-                    {n.content}
-                  </p>
-                  <div className="small muted">
-                    {n.tags.length > 0 ? `#${n.tags.join(" #")} · ` : ""}
-                    {n.updatedAt}
-                  </div>
-                </div>
+                </article>
               ))}
             </div>
           )}
@@ -643,89 +839,107 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
 
       {/* TAB: TODOS */}
       {tab === "todos" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <form onSubmit={(e) => void handleAddTodo(e)} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <div className="ast-section-stack">
+          <form className="ast-form-card" onSubmit={(e) => void handleAddTodo(e)}>
+            <h3>Yeni Yapılacak</h3>
+            <div className="ast-todo-form-row">
+              <label className="agent-field ast-flex-grow">
+                <span className="agent-field-label">Görev *</span>
+                <input
+                  type="text"
+                  value={todoTitle}
+                  onChange={(e) => setTodoTitle(e.target.value)}
+                  placeholder="Yapılacak görev..."
+                />
+              </label>
+              <label className="agent-field ast-compact-field">
+                <span className="agent-field-label">Öncelik</span>
+                <select
+                  value={todoPriority}
+                  onChange={(e) => setTodoPriority(e.target.value as TodoPriority)}
+                >
+                  <option value="low">Düşük</option>
+                  <option value="normal">Normal</option>
+                  <option value="high">Yüksek</option>
+                </select>
+              </label>
+              <label className="agent-field ast-compact-field">
+                <span className="agent-field-label">Son Tarih</span>
+                <input
+                  type="date"
+                  value={todoDueAt}
+                  onChange={(e) => setTodoDueAt(e.target.value)}
+                />
+              </label>
+            </div>
+            <label className="agent-field">
+              <span className="agent-field-label">Açıklama (isteğe bağlı)</span>
               <input
                 type="text"
-                value={todoTitle}
-                onChange={(e) => setTodoTitle(e.target.value)}
-                placeholder="Yapılacak görev..."
-                style={{ flex: 1, minWidth: 220 }}
+                value={todoNotes}
+                onChange={(e) => setTodoNotes(e.target.value)}
+                placeholder="Ek detay veya not..."
               />
-              <select value={todoPriority} onChange={(e) => setTodoPriority(e.target.value as TodoPriority)}>
-                <option value="low">Düşük</option>
-                <option value="normal">Normal</option>
-                <option value="high">Yüksek</option>
-              </select>
-              <input
-                type="date"
-                value={todoDueAt}
-                onChange={(e) => setTodoDueAt(e.target.value)}
-              />
-              <button type="submit" className="studio-btn primary">
-                Ekle
+            </label>
+            <div className="ast-form-foot">
+              <button
+                type="submit"
+                className="studio-btn primary"
+                disabled={savingTodo || !todoTitle.trim()}
+              >
+                {savingTodo ? "Ekleniyor…" : "+ Yapılacak Ekle"}
               </button>
             </div>
-            <input
-              type="text"
-              value={todoNotes}
-              onChange={(e) => setTodoNotes(e.target.value)}
-              placeholder="İsteğe bağlı açıklama..."
-            />
           </form>
 
-          <div style={{ display: "flex", gap: 6 }}>
-            {(["open", "done", "all"] as const).map((f) => (
-              <button
-                key={f}
-                type="button"
-                className={todoFilter === f ? "studio-btn primary" : "studio-btn"}
-                onClick={() => setTodoFilter(f)}
-              >
-                {f === "open" ? "Açık" : f === "done" ? "Tamamlanan" : "Tümü"}
-              </button>
-            ))}
+          <div className="ast-list-bar">
+            <div className="cli-filter-strip">
+              {(["open", "done", "all"] as const).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  className={todoFilter === f ? "cli-filter-pill active" : "cli-filter-pill"}
+                  onClick={() => setTodoFilter(f)}
+                >
+                  {f === "open" ? "Açık" : f === "done" ? "Tamamlanan" : "Tümü"}
+                </button>
+              ))}
+            </div>
+            <span className="small muted">{todos.length} kayıt</span>
           </div>
 
           {todos.length === 0 ? (
-            <p className="small muted">Bu filtrede yapılacak yok.</p>
+            <div className="agents-empty-state">
+              <div className="agents-empty-title">Bu filtrede yapılacak görev yok</div>
+              <p className="muted small">Yeni bir görev ekleyebilir veya diğer filtreleri kontrol edebilirsiniz.</p>
+            </div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div className="ast-list-stack">
               {todos.map((t) => (
                 <div
                   key={t.id}
-                  style={{
-                    padding: "8px 10px",
-                    borderRadius: 8,
-                    border: "1px solid var(--border, #2a2f3a)",
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gap: 10,
-                    opacity: t.status === "done" ? 0.65 : 1,
-                  }}
+                  className={t.status === "done" ? "ast-todo-card is-done" : "ast-todo-card"}
                 >
-                  <label style={{ display: "flex", alignItems: "center", gap: 8, flex: 1, cursor: "pointer" }}>
+                  <label className="ast-todo-check-label">
                     <input
                       type="checkbox"
                       checked={t.status === "done"}
                       onChange={() => void toggleAssistantTodo(t.id).then(refreshAll)}
                     />
-                    <div>
-                      <div style={{ textDecoration: t.status === "done" ? "line-through" : "none" }}>
-                        {t.title}
+                    <div className="ast-todo-content">
+                      <div className="ast-todo-title-row">
+                        <span className="ast-todo-title">{t.title}</span>
+                        <span className={`ast-priority-pill priority-${t.priority}`}>
+                          {PRIORITY_LABELS[t.priority]}
+                        </span>
+                        {t.dueAt && <span className="agent-badge">📅 {t.dueAt}</span>}
                       </div>
-                      <div className="small muted">
-                        {PRIORITY_LABELS[t.priority]}
-                        {t.dueAt ? ` · Son tarih: ${t.dueAt}` : ""}
-                        {t.notes ? ` · ${t.notes}` : ""}
-                      </div>
+                      {t.notes && <div className="small muted">{t.notes}</div>}
                     </div>
                   </label>
                   <button
                     type="button"
-                    className="studio-btn"
+                    className="studio-btn danger-btn wf-mini-btn"
                     onClick={() => void deleteAssistantTodo(t.id).then(refreshAll)}
                   >
                     Sil
@@ -739,80 +953,128 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
 
       {/* TAB: RECURRING TASKS */}
       {tab === "recurring" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <form onSubmit={(e) => void handleAddRecurring(e)} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <div className="ast-section-stack">
+          <form className="ast-form-card" onSubmit={(e) => void handleSaveRecurring(e)}>
+            <div className="wf-section-head">
+              <h3>{editingRecId ? "Tekrarlayan Görevi Düzenle" : "Yeni Tekrarlayan Görev"}</h3>
+              {editingRecId && (
+                <button type="button" className="studio-btn wf-mini-btn" onClick={resetRecForm}>
+                  İptal
+                </button>
+              )}
+            </div>
+            <div className="ast-todo-form-row">
+              <label className="agent-field ast-flex-grow">
+                <span className="agent-field-label">Başlık *</span>
+                <input
+                  type="text"
+                  value={recTitle}
+                  onChange={(e) => setRecTitle(e.target.value)}
+                  placeholder="Tekrarlayan görev başlığı..."
+                />
+              </label>
+              <label className="agent-field ast-compact-field">
+                <span className="agent-field-label">Periyot</span>
+                <select
+                  value={recSchedule}
+                  onChange={(e) => setRecSchedule(e.target.value as RecurringSchedule)}
+                >
+                  <option value="daily">Her gün</option>
+                  <option value="weekdays">Hafta içi</option>
+                  <option value="weekly">Haftalık</option>
+                  <option value="monthly">Aylık</option>
+                </select>
+              </label>
+              <label className="agent-field ast-time-field">
+                <span className="agent-field-label">Saat</span>
+                <input type="time" value={recTime} onChange={(e) => setRecTime(e.target.value)} />
+              </label>
+            </div>
+            <label className="agent-field">
+              <span className="agent-field-label">Açıklama (isteğe bağlı)</span>
               <input
                 type="text"
-                value={recTitle}
-                onChange={(e) => setRecTitle(e.target.value)}
-                placeholder="Tekrarlayan görev başlığı..."
-                style={{ flex: 1, minWidth: 200 }}
+                value={recDesc}
+                onChange={(e) => setRecDesc(e.target.value)}
+                placeholder="Her tetiklendiğinde hatırlatılacak detay..."
               />
-              <select value={recSchedule} onChange={(e) => setRecSchedule(e.target.value as RecurringSchedule)}>
-                <option value="daily">Her gün</option>
-                <option value="weekdays">Hafta içi</option>
-                <option value="weekly">Haftalık</option>
-                <option value="monthly">Aylık</option>
-              </select>
-              <input type="time" value={recTime} onChange={(e) => setRecTime(e.target.value)} />
-              <button type="submit" className="studio-btn primary">
-                Ekle
+            </label>
+            <div className="ast-form-foot">
+              <button
+                type="submit"
+                className="studio-btn primary"
+                disabled={savingRec || !recTitle.trim()}
+              >
+                {savingRec
+                  ? "Kaydediliyor…"
+                  : editingRecId
+                    ? "Görevi Güncelle"
+                    : "+ Tekrarlayan Görev Ekle"}
               </button>
             </div>
-            <input
-              type="text"
-              value={recDesc}
-              onChange={(e) => setRecDesc(e.target.value)}
-              placeholder="İsteğe bağlı açıklama..."
-            />
           </form>
 
           {recurring.length === 0 ? (
-            <p className="small muted">Henüz tekrarlayan görev yok.</p>
+            <div className="agents-empty-state">
+              <div className="agents-empty-title">Henüz tekrarlayan görev yok</div>
+              <p className="muted small">
+                Günlük, hafta içi, haftalık veya aylık otomatik hatırlatma ve yapılacaklar tanımlayabilirsiniz.
+              </p>
+            </div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="ast-list-stack">
               {recurring.map((r) => (
                 <div
                   key={r.id}
-                  style={{
-                    padding: 10,
-                    borderRadius: 8,
-                    border: "1px solid var(--border, #2a2f3a)",
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gap: 10,
-                  }}
+                  className={r.enabled ? "ast-rec-card" : "ast-rec-card paused"}
                 >
-                  <div>
-                    <strong>{r.title}</strong>{" "}
-                    <span className="small muted">
-                      ({SCHEDULE_LABELS[r.schedule]} · {r.timeOfDay})
-                    </span>
-                    {r.description && <div className="small">{r.description}</div>}
+                  <div className="ast-rec-main">
+                    <div className="cli-card-title-row">
+                      <strong>{r.title}</strong>
+                      <span className={`status-pill ${r.enabled ? "ready" : "missing"}`}>
+                        {r.enabled ? "Aktif" : "Duraklatıldı"}
+                      </span>
+                      <span className="agent-badge">
+                        {SCHEDULE_LABELS[r.schedule]} · {r.timeOfDay}
+                      </span>
+                    </div>
+                    {r.description && <div className="small muted">{r.description}</div>}
                     <div className="small muted">
-                      Sonraki: {r.nextRunAt ? new Date(r.nextRunAt).toLocaleString("tr-TR") : "-"}
+                      Sonraki çalışma: {formatDateTime(r.nextRunAt)}
                     </div>
                   </div>
-                  <div style={{ display: "flex", gap: 6 }}>
+                  <div className="wf-step-controls">
                     <button
                       type="button"
-                      className="studio-btn"
-                      onClick={() => void runRecurringTaskNow(r.id).then(refreshAll)}
+                      className="studio-btn wf-mini-btn"
+                      onClick={() =>
+                        void runRecurringTaskNow(r.id).then(() => {
+                          setNotice(`"${r.title}" çalıştırıldı ve yapılacaklara eklendi.`);
+                          return refreshAll();
+                        })
+                      }
                     >
-                      Şimdi Çalıştır
+                      ▶ Şimdi Çalıştır
                     </button>
                     <button
                       type="button"
-                      className="studio-btn"
-                      onClick={() => void updateRecurringTask(r.id, { enabled: !r.enabled }).then(refreshAll)}
+                      className="studio-btn wf-mini-btn"
+                      onClick={() => startEditRec(r)}
+                    >
+                      Düzenle
+                    </button>
+                    <button
+                      type="button"
+                      className="studio-btn wf-mini-btn"
+                      onClick={() =>
+                        void updateRecurringTask(r.id, { enabled: !r.enabled }).then(refreshAll)
+                      }
                     >
                       {r.enabled ? "Duraklat" : "Aktifleştir"}
                     </button>
                     <button
                       type="button"
-                      className="studio-btn"
+                      className="studio-btn danger-btn wf-mini-btn"
                       onClick={() => void deleteRecurringTask(r.id).then(refreshAll)}
                     >
                       Sil
@@ -827,147 +1089,182 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
 
       {/* TAB: OPTIONAL CALENDAR */}
       {tab === "calendar" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          <div className="small muted">
-            Takvim bağlantısı isteğe bağlıdır. ICS URL (Google / Outlook / iCloud), yerel <code>.ics</code> dosyası
-            veya yerel takvim ekleyebilirsiniz. Bağlıysa asistan yaklaşan etkinlikleri okuyabilir.
+        <div className="ast-calendar-grid">
+          <div className="ast-section-stack">
+            <form className="ast-form-card" onSubmit={(e) => void handleAddCalendarSource(e)}>
+              <h3>Takvim Kaynağı Bağla</h3>
+              <p className="muted small">
+                ICS URL (Google / Outlook / iCloud), yerel <code>.ics</code> dosyası veya yerel takvim ekleyebilirsiniz.
+              </p>
+              <div className="agent-form-grid">
+                <label className="agent-field">
+                  <span className="agent-field-label">Takvim Adı</span>
+                  <input
+                    type="text"
+                    value={calName}
+                    onChange={(e) => setCalName(e.target.value)}
+                    placeholder="Örn. İş Takvimi"
+                  />
+                </label>
+                <label className="agent-field">
+                  <span className="agent-field-label">Kaynak Türü</span>
+                  <select
+                    value={calKind}
+                    onChange={(e) => setCalKind(e.target.value as CalendarSourceKind)}
+                  >
+                    <option value="ics_url">ICS URL</option>
+                    <option value="ics_file">Yerel .ics Dosyası</option>
+                    <option value="manual">Yerel Takvim</option>
+                  </select>
+                </label>
+              </div>
+              {calKind !== "manual" && (
+                <label className="agent-field">
+                  <span className="agent-field-label">
+                    {calKind === "ics_url" ? "ICS URL" : "Dosya Yolu"}
+                  </span>
+                  <input
+                    type="text"
+                    value={calUri}
+                    onChange={(e) => setCalUri(e.target.value)}
+                    placeholder={
+                      calKind === "ics_url"
+                        ? "https://.../calendar.ics"
+                        : "C:\\Users\\...\\takvim.ics"
+                    }
+                  />
+                </label>
+              )}
+              <div className="ast-form-foot">
+                <button type="submit" className="studio-btn primary">
+                  Takvim Bağla
+                </button>
+              </div>
+            </form>
+
+            <div className="ast-form-card">
+              <h3>Bağlı Takvimler ({calSources.length})</h3>
+              {calSources.length === 0 ? (
+                <p className="muted small">Henüz bağlı takvim kaynağı yok.</p>
+              ) : (
+                <div className="ast-list-stack">
+                  {calSources.map((s) => (
+                    <div key={s.id} className="ast-cal-item">
+                      <div className="ast-rec-main">
+                        <div className="cli-card-title-row">
+                          <strong>{s.name}</strong>
+                          <span className="agent-badge">{CALENDAR_KIND_LABELS[s.kind]}</span>
+                        </div>
+                        {s.lastError && <div className="error small">Hata: {s.lastError}</div>}
+                        {s.lastSyncedAt && (
+                          <div className="small muted">
+                            Son eşitleme: {formatDateTime(s.lastSyncedAt)}
+                          </div>
+                        )}
+                      </div>
+                      <div className="wf-step-controls">
+                        {s.kind !== "manual" && (
+                          <button
+                            type="button"
+                            className="studio-btn wf-mini-btn"
+                            disabled={syncingCalId === s.id}
+                            onClick={() => void handleSyncSource(s.id)}
+                          >
+                            {syncingCalId === s.id ? "Eşitleniyor…" : "⟳ Eşitle"}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="studio-btn danger-btn wf-mini-btn"
+                          onClick={() => void deleteCalendarSource(s.id).then(refreshAll)}
+                        >
+                          Kaldır
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
-          <form onSubmit={(e) => void handleAddCalendarSource(e)} style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <input
-              type="text"
-              value={calName}
-              onChange={(e) => setCalName(e.target.value)}
-              placeholder="Takvim adı (örn. İş Takvimi)"
-              style={{ width: 180 }}
-            />
-            <select value={calKind} onChange={(e) => setCalKind(e.target.value as CalendarSourceKind)}>
-              <option value="ics_url">ICS URL</option>
-              <option value="ics_file">Yerel .ics Dosyası</option>
-              <option value="manual">Yerel Takvim</option>
-            </select>
-            {calKind !== "manual" && (
-              <input
-                type="text"
-                value={calUri}
-                onChange={(e) => setCalUri(e.target.value)}
-                placeholder={calKind === "ics_url" ? "https://.../calendar.ics" : "C:\\Users\\...\\takvim.ics"}
-                style={{ flex: 1, minWidth: 220 }}
-              />
-            )}
-            <button type="submit" className="studio-btn primary">
-              Takvim Bağla
-            </button>
-          </form>
-
-          {calSources.length > 0 && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <strong className="small">Bağlı Takvimler</strong>
-              {calSources.map((s) => (
-                <div
-                  key={s.id}
-                  style={{
-                    padding: "8px 10px",
-                    borderRadius: 8,
-                    border: "1px solid var(--border, #2a2f3a)",
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gap: 8,
-                  }}
+          <div className="ast-section-stack">
+            <form className="ast-form-card" onSubmit={(e) => void handleAddManualEvent(e)}>
+              <h3>Hızlı Etkinlik Ekle</h3>
+              <label className="agent-field">
+                <span className="agent-field-label">Etkinlik Başlığı *</span>
+                <input
+                  type="text"
+                  value={evTitle}
+                  onChange={(e) => setEvTitle(e.target.value)}
+                  placeholder="Örn. Sprint Planlama"
+                />
+              </label>
+              <div className="agent-form-grid">
+                <label className="agent-field">
+                  <span className="agent-field-label">Başlangıç *</span>
+                  <input
+                    type="datetime-local"
+                    value={evStart}
+                    onChange={(e) => setEvStart(e.target.value)}
+                  />
+                </label>
+                <label className="agent-field">
+                  <span className="agent-field-label">Konum (isteğe bağlı)</span>
+                  <input
+                    type="text"
+                    value={evLocation}
+                    onChange={(e) => setEvLocation(e.target.value)}
+                    placeholder="Toplantı odası / link"
+                  />
+                </label>
+              </div>
+              <div className="ast-form-foot">
+                <button
+                  type="submit"
+                  className="studio-btn primary"
+                  disabled={!evTitle.trim() || !evStart}
                 >
-                  <div>
-                    <strong>{s.name}</strong> <span className="small muted">({s.kind})</span>
-                    {s.lastError && <div className="small" style={{ color: "#fca5a5" }}>Hata: {s.lastError}</div>}
-                    {s.lastSyncedAt && <div className="small muted">Son eşitleme: {s.lastSyncedAt}</div>}
-                  </div>
-                  <div style={{ display: "flex", gap: 6 }}>
-                    {s.kind !== "manual" && (
+                  + Etkinlik Ekle
+                </button>
+              </div>
+            </form>
+
+            <div className="ast-form-card">
+              <h3>Yaklaşan Etkinlikler (14 gün)</h3>
+              {!calConnected ? (
+                <p className="muted small">Henüz takvim bağlı değil.</p>
+              ) : calEvents.length === 0 ? (
+                <p className="muted small">Önümüzdeki 14 gün içinde etkinlik yok.</p>
+              ) : (
+                <div className="ast-list-stack">
+                  {calEvents.map((ev) => (
+                    <div key={ev.id} className="ast-cal-item">
+                      <div className="ast-rec-main">
+                        <div className="cli-card-title-row">
+                          <strong>{ev.title}</strong>
+                          <span className="agent-badge">{ev.sourceName}</span>
+                        </div>
+                        <div className="small muted">
+                          {formatDateTime(ev.startAt)}
+                          {ev.location ? ` · ${ev.location}` : ""}
+                        </div>
+                      </div>
                       <button
                         type="button"
-                        className="studio-btn"
-                        onClick={() => void syncCalendarSource(s.id).then(refreshAll)}
+                        className="studio-btn danger-btn wf-mini-btn"
+                        onClick={() => void deleteCalendarEvent(ev.id).then(refreshAll)}
                       >
-                        Eşitle
+                        Sil
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      className="studio-btn"
-                      onClick={() => void deleteCalendarSource(s.id).then(refreshAll)}
-                    >
-                      Kaldır
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* Quick local event form */}
-          <form onSubmit={(e) => void handleAddManualEvent(e)} style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <input
-              type="text"
-              value={evTitle}
-              onChange={(e) => setEvTitle(e.target.value)}
-              placeholder="Hızlı etkinlik ekle..."
-              style={{ flex: 1, minWidth: 180 }}
-            />
-            <input type="datetime-local" value={evStart} onChange={(e) => setEvStart(e.target.value)} />
-            <input
-              type="text"
-              value={evLocation}
-              onChange={(e) => setEvLocation(e.target.value)}
-              placeholder="Konum (isteğe bağlı)"
-              style={{ width: 160 }}
-            />
-            <button type="submit" className="studio-btn">
-              Etkinlik Ekle
-            </button>
-          </form>
-
-          {/* Upcoming events */}
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <strong className="small">Yaklaşan Etkinlikler (14 gün)</strong>
-            {!calConnected ? (
-              <p className="small muted">Henüz takvim bağlı değil.</p>
-            ) : calEvents.length === 0 ? (
-              <p className="small muted">Önümüzdeki 14 gün içinde etkinlik yok.</p>
-            ) : (
-              calEvents.map((ev) => (
-                <div
-                  key={ev.id}
-                  style={{
-                    padding: "8px 10px",
-                    borderRadius: 8,
-                    border: "1px solid var(--border, #2a2f3a)",
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gap: 8,
-                  }}
-                >
-                  <div>
-                    <strong>{ev.title}</strong>{" "}
-                    <span className="small muted">[{ev.sourceName}]</span>
-                    <div className="small muted">
-                      {new Date(ev.startAt).toLocaleString("tr-TR")}
-                      {ev.location ? ` · ${ev.location}` : ""}
                     </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="studio-btn"
-                    onClick={() => void deleteCalendarEvent(ev.id).then(refreshAll)}
-                  >
-                    Sil
-                  </button>
+                  ))}
                 </div>
-              ))
-            )}
+              )}
+            </div>
           </div>
         </div>
       )}
-    </div>
+    </section>
   );
 }

@@ -11,7 +11,7 @@ export const PROVIDER_KINDS = ["ollama", "openai-compatible"] as const;
 export type ProviderKind = (typeof PROVIDER_KINDS)[number];
 
 export const DEFAULT_BASE_URLS: Record<ProviderKind, string> = {
-  ollama: "http://127.0.0.1:11434",
+  ollama: process.env.MAR_OLLAMA_URL?.trim() || "http://127.0.0.1:11434",
   "openai-compatible": "https://api.openai.com/v1",
 };
 

@@ -35,32 +35,40 @@ function parseModelList(stdout: string): string[] {
   return models;
 }
 
-function extractStreamJsonDelta(line: string): string | null {
+function extractStreamJsonInfo(line: string): { delta: string | null; sessionId: string | null } {
   try {
     const ev = JSON.parse(line) as {
       type?: string;
       subtype?: string;
       text?: string;
       result?: string;
+      session_id?: string;
+      chat_id?: string;
+      conversation_id?: string;
       message?: { content?: Array<{ type?: string; text?: string }> };
       delta?: { text?: string };
     };
+    const sessionId =
+      (typeof ev.session_id === "string" && ev.session_id.trim()) ||
+      (typeof ev.chat_id === "string" && ev.chat_id.trim()) ||
+      (typeof ev.conversation_id === "string" && ev.conversation_id.trim()) ||
+      null;
     if (ev.type === "assistant" && Array.isArray(ev.message?.content)) {
       const joined = ev.message.content
         .filter((part) => part.type === "text" && typeof part.text === "string")
         .map((part) => part.text)
         .join("");
-      return joined || null;
+      return { delta: joined || null, sessionId };
     }
     if (typeof ev.delta?.text === "string") {
-      return ev.delta.text;
+      return { delta: ev.delta.text, sessionId };
     }
     if (typeof ev.text === "string" && ev.type !== "system") {
-      return ev.text;
+      return { delta: ev.text, sessionId };
     }
-    return null;
+    return { delta: null, sessionId };
   } catch {
-    return line;
+    return { delta: line, sessionId: null };
   }
 }
 
@@ -171,12 +179,16 @@ export const cursorAdapter: CliToolAdapter = {
     if (input.model?.trim()) {
       args.push("--model", input.model.trim());
     }
+    if (input.sessionId?.trim()) {
+      args.push("--resume", input.sessionId.trim());
+    }
     if (input.mode === "plan" || input.mode === "ask") {
       args.push("--mode", input.mode);
     }
 
     let lineBuffer = "";
     let fullText = "";
+    let emittedSessionId: string | null = null;
 
     for await (const ev of spawnStream(status.binaryPath, args, {
       cwd: input.workspaceDir,
@@ -191,10 +203,14 @@ export const cursorAdapter: CliToolAdapter = {
           const line = lineBuffer.slice(0, nl).trim();
           lineBuffer = lineBuffer.slice(nl + 1);
           if (line) {
-            const delta = extractStreamJsonDelta(line);
-            if (delta) {
-              fullText += delta;
-              yield { type: "delta", text: delta };
+            const info = extractStreamJsonInfo(line);
+            if (info.sessionId && info.sessionId !== emittedSessionId) {
+              emittedSessionId = info.sessionId;
+              yield { type: "session", sessionId: info.sessionId };
+            }
+            if (info.delta) {
+              fullText += info.delta;
+              yield { type: "delta", text: info.delta };
             }
           }
           nl = lineBuffer.indexOf("\n");
@@ -207,10 +223,14 @@ export const cursorAdapter: CliToolAdapter = {
       } else if (ev.type === "done") {
         const rest = lineBuffer.trim();
         if (rest) {
-          const delta = extractStreamJsonDelta(rest);
-          if (delta) {
-            fullText += delta;
-            yield { type: "delta", text: delta };
+          const info = extractStreamJsonInfo(rest);
+          if (info.sessionId && info.sessionId !== emittedSessionId) {
+            emittedSessionId = info.sessionId;
+            yield { type: "session", sessionId: info.sessionId };
+          }
+          if (info.delta) {
+            fullText += info.delta;
+            yield { type: "delta", text: info.delta };
           }
         }
         yield { type: "done", exitCode: ev.exitCode, output: fullText || ev.output };
