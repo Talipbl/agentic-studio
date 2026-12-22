@@ -1,18 +1,18 @@
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tauri::{Manager, RunEvent};
+use tauri::{AppHandle, Manager, RunEvent};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 const BACKEND_HOST: &str = "127.0.0.1";
 const BACKEND_PORT: u16 = 47821;
-const BACKEND_READY_TIMEOUT: Duration = Duration::from_secs(20);
+const BACKEND_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -26,6 +26,71 @@ fn project_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path
+    }
+}
+
+fn runtime_has_backend(root: &Path) -> bool {
+    root.join("server").join("src").join("index.ts").exists()
+}
+
+fn packaged_runtime_root(app: &AppHandle) -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        let resource_dir = strip_verbatim_prefix(resource_dir);
+        candidates.push(resource_dir.join("runtime"));
+        candidates.push(resource_dir);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let dir = strip_verbatim_prefix(dir.to_path_buf());
+            candidates.push(dir.join("runtime"));
+            candidates.push(dir.join("resources").join("runtime"));
+        }
+    }
+
+    for candidate in &candidates {
+        if runtime_has_backend(candidate) {
+            return Ok(candidate.clone());
+        }
+    }
+
+    Err(format!(
+        "Paketlenmiş arka uç bulunamadı. Denenen yollar: {}",
+        candidates
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+fn runtime_root(app: &AppHandle) -> Result<PathBuf, String> {
+    if cfg!(debug_assertions) {
+        Ok(project_root())
+    } else {
+        packaged_runtime_root(app)
+    }
+}
+
+fn node_binary(root: &Path) -> PathBuf {
+    let bundled = if cfg!(windows) {
+        root.join("node").join("node.exe")
+    } else {
+        root.join("node").join("node")
+    };
+    if bundled.exists() {
+        bundled
+    } else {
+        PathBuf::from("node")
+    }
+}
+
 fn backend_addr() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], BACKEND_PORT))
 }
@@ -34,8 +99,8 @@ fn backend_is_listening() -> bool {
     TcpStream::connect_timeout(&backend_addr(), Duration::from_millis(200)).is_ok()
 }
 
-fn start_backend() -> Result<Child, String> {
-    let root = project_root();
+fn start_backend(app: &AppHandle) -> Result<Child, String> {
+    let root = runtime_root(app)?;
     let tsx_cli = root
         .join("node_modules")
         .join("tsx")
@@ -44,21 +109,30 @@ fn start_backend() -> Result<Child, String> {
     let entry = root.join("server").join("src").join("index.ts");
 
     if !tsx_cli.exists() {
-        return Err(
-            "Node bağımlılıkları bulunamadı. Proje klasöründe `npm install` çalıştırın.".into(),
-        );
+        return Err(if cfg!(debug_assertions) {
+            "Node bağımlılıkları bulunamadı. Proje klasöründe `npm install` çalıştırın.".into()
+        } else {
+            format!(
+                "Paketlenmiş Node bağımlılıkları bulunamadı: {}",
+                tsx_cli.display()
+            )
+        });
     }
     if !entry.exists() {
-        return Err("Arka uç giriş dosyası bulunamadı: server/src/index.ts".into());
+        return Err(format!(
+            "Arka uç giriş dosyası bulunamadı: {}",
+            entry.display()
+        ));
     }
 
-    let mut command = Command::new("node");
+    let mut command = Command::new(node_binary(&root));
     command
         .arg(&tsx_cli)
         .arg(&entry)
         .current_dir(&root)
         .env("MAR_HOST", BACKEND_HOST)
         .env("MAR_PORT", BACKEND_PORT.to_string())
+        .env("MAR_RUNTIME_ROOT", &root)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
@@ -91,7 +165,7 @@ fn wait_for_backend(child: &mut Child) -> Result<(), String> {
             Err(error) => return Err(format!("Arka uç durumu okunamadı: {error}")),
         }
     }
-    Err("Arka uç 20 saniye içinde hazır olmadı.".into())
+    Err("Arka uç 30 saniye içinde hazır olmadı.".into())
 }
 
 fn stop_backend(state: &BackendProcess) {
@@ -116,7 +190,7 @@ fn stop_backend(state: &BackendProcess) {
     }
 }
 
-fn launch_backend() -> Result<Option<Child>, String> {
+fn launch_backend(app: &AppHandle) -> Result<Option<Child>, String> {
     if backend_is_listening() {
         return Err(
             "47821 portu kullanımda. Açık bir arka uç veya başka bir uygulama varsa kapatıp yeniden deneyin."
@@ -124,7 +198,7 @@ fn launch_backend() -> Result<Option<Child>, String> {
         );
     }
 
-    let mut child = start_backend()?;
+    let mut child = start_backend(app)?;
     if let Err(error) = wait_for_backend(&mut child) {
         let _ = child.kill();
         let _ = child.wait();
@@ -139,7 +213,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let child = launch_backend()?;
+            let child = launch_backend(app.handle())?;
             app.manage(BackendProcess(Mutex::new(child)));
             Ok(())
         })

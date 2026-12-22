@@ -22,6 +22,9 @@ secrets.json
 rag-service/.venv
 rag-service/__pycache__
 rag-service/**/__pycache__
+src-tauri/resources/runtime/*
+!src-tauri/resources/runtime/.gitkeep
+src-tauri/resources/cache/
 
 # Editor directories and files
 .vscode/*

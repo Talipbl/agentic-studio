@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -70,6 +71,10 @@ export async function checkAndRecoverRagSidecar(): Promise<boolean> {
 }
 
 function projectRoot(): string {
+  const override = process.env.MAR_RUNTIME_ROOT?.trim();
+  if (override) {
+    return override;
+  }
   return join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 }
 
@@ -78,8 +83,19 @@ function sidecarPython(): string | null {
   if (override && existsSync(override)) {
     return override;
   }
-  const venv = join(projectRoot(), "rag-service", ".venv", "Scripts", "python.exe");
-  return existsSync(venv) ? venv : null;
+
+  const candidates = [
+    join(projectRoot(), "python", "python.exe"),
+    join(projectRoot(), "python", "bin", "python"),
+    join(projectRoot(), "rag-service", ".venv", "Scripts", "python.exe"),
+    join(projectRoot(), "rag-service", ".venv", "bin", "python"),
+  ];
+  const appData = process.env.APPDATA?.trim();
+  if (appData) {
+    candidates.push(join(appData, "AgenticStudio", "rag-venv", "Scripts", "python.exe"));
+  }
+
+  return candidates.find((path) => existsSync(path)) ?? null;
 }
 
 async function fetchJson<T>(path: string, init?: RequestInit, timeoutMs = 8000): Promise<T> {
@@ -122,6 +138,36 @@ export async function ensureRagSidecar(): Promise<boolean> {
   }
 }
 
+function bundledRagCacheDir(): string {
+  return join(projectRoot(), "rag-cache");
+}
+
+function userChromaCacheDir(): string {
+  return join(homedir(), ".cache", "chroma");
+}
+
+function seedBundledRagCache(): void {
+  const bundledModel = join(
+    bundledRagCacheDir(),
+    "onnx_models",
+    "all-MiniLM-L6-v2",
+    "onnx",
+    "model.onnx",
+  );
+  const userModel = join(
+    userChromaCacheDir(),
+    "onnx_models",
+    "all-MiniLM-L6-v2",
+    "onnx",
+    "model.onnx",
+  );
+  if (!existsSync(bundledModel) || existsSync(userModel)) {
+    return;
+  }
+  mkdirSync(userChromaCacheDir(), { recursive: true });
+  cpSync(bundledRagCacheDir(), userChromaCacheDir(), { recursive: true });
+}
+
 async function startSidecarProcess(): Promise<boolean> {
   const python = sidecarPython();
   const entry = join(projectRoot(), "rag-service", "run.py");
@@ -129,12 +175,15 @@ async function startSidecarProcess(): Promise<boolean> {
     return false;
   }
 
+  seedBundledRagCache();
+
   child = spawn(python, [entry], {
     cwd: join(projectRoot(), "rag-service"),
     env: {
       ...process.env,
       MAR_RAG_HOST: RAG_HOST,
       MAR_RAG_PORT: String(RAG_PORT),
+      PYTHONPATH: join(projectRoot(), "rag-service"),
     },
     stdio: "ignore",
     windowsHide: true,
@@ -144,7 +193,7 @@ async function startSidecarProcess(): Promise<boolean> {
   });
 
   const started = Date.now();
-  while (Date.now() - started < 25_000) {
+  while (Date.now() - started < 45_000) {
     const health = await getRagSidecarHealth();
     if (health.reachable) {
       return true;

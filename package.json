@@ -7,6 +7,8 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "build:all": "npm run build && npx tsc --noEmit -p server",
+    "stage:desktop": "node scripts/stage-desktop-runtime.mjs",
+    "build:desktop": "npm run build && npm run stage:desktop",
     "test:server": "tsx --test server/src/graphs/*.test.ts server/src/hooks/*.test.ts server/src/otel-trace-store.test.ts server/src/vision.test.ts server/src/job-queue.test.ts server/src/questions.test.ts server/src/orchestrator-presets.test.ts",
     "preview": "vite preview",
     "server": "tsx server/src/index.ts",

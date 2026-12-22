@@ -26,7 +26,20 @@ npm run tauri:dev
 npm run tauri:build
 ```
 
-Gereksinimler: Node.js, Python 3.12, Rust, Windows C++ Build Tools.
+`tauri:build`, önce arayüzü derler, ardından Node sunucusu, gömülü `node.exe`, taşınabilir Python 3.12, RAG paketleri ve MiniLM model önbelleğini `src-tauri/resources/runtime` altına sahneleyip kurulum paketine ekler. Çıktılar:
+
+- `src-tauri/target/release/` uygulama ikilisi
+- `src-tauri/target/release/bundle/nsis/` Windows kurulum paketi
+
+NSIS kurulum penceresinde bileşenler seçilebilir:
+- **Agentic Studio ve Node sunucusu** (zorunlu)
+- **Python RAG motoru** (varsayılan seçili; LlamaIndex, Chroma, yerel gömü modeli)
+- **Masaüstü kısayolu**
+- **Başlat menüsü kısayolu**
+
+Varsayılan kurulumda tüm özellikler hedef makinede ek Python/Node kurulumu olmadan çalışır. RAG bileşeni kaldırılırsa uygulama SQLite FTS5 yedeğine düşer.
+
+Gereksinimler (geliştirme / paketleme): Node.js, Python 3.12, Rust, Windows C++ Build Tools. İlk paketlemede gömülü Python indirilir; RAG venv yoksa `npm run rag:setup` çalışır.
 
 > Tauri açıkken ayrıca `npm run server` çalıştırmayın; `47821` portu çakışır.
 
@@ -49,6 +62,7 @@ Derleme ve test komutları:
 ```bash
 npm run build:all
 npm run test:server
+npm run stage:desktop
 ```
 
 ## RAG ve Bellek

@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build:desktop",
     "frontendDist": "../dist"
   },
   "app": {
@@ -27,12 +27,17 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": {
+      "resources/runtime/": "runtime/"
+    },
     "publisher": "Talip Bulundu",
     "shortDescription": "Çok ajanlı yerel ve bulut AI çalışma alanı",
     "longDescription": "Windows üzerinde yerel/bulut modelleri, CLI araçlarını, yerel RAG ve kişisel asistanı birlikte yöneten masaüstü uygulaması.",
     "windows": {
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "template": "./windows/installer.nsi",
+        "installerHooks": "./windows/hooks.nsh"
       }
     },
     "icon": [
