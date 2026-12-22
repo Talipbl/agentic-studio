@@ -528,14 +528,24 @@ export function resolveManagerSelection(
     managerMode?: string | null;
     managerProviderId?: string | null;
     managerModel?: string | null;
+    preset?: OrchestratorPreset | null;
   },
 ): ManagerSelection {
   const mode: ManagerMode = input.managerMode === "explicit" ? "explicit" : "auto";
+  const allowCli = !input.preset || input.preset.allowedChannels.includes("cli");
+  const eligibleModels = allowCli
+    ? inventory.models
+    : inventory.models.filter((item) => !item.providerId.startsWith("cli:"));
 
   if (mode === "explicit") {
     const selected = findInventoryModel(inventory, input.managerProviderId, input.managerModel);
     if (!selected) {
       throw new Error("Seçilen orkestrasyon modeli kullanılamıyor. Sağlayıcıyı ve modeli kontrol edin.");
+    }
+    if (!allowCli && selected.providerId.startsWith("cli:")) {
+      throw new Error(
+        "Seçilen orkestrasyon modeli aktif yönlendirme preset'i ile uyumlu değil (CLI kanalı kapalı).",
+      );
     }
     return {
       mode,
@@ -546,8 +556,10 @@ export function resolveManagerSelection(
   }
 
   const saved = getOrchestratorSettings(db);
-  const savedModel = findInventoryModel(inventory, saved.providerId, saved.model);
-  const fallback = savedModel ?? inventory.models[0] ?? null;
+  const savedModel =
+    eligibleModels.find((item) => item.providerId === saved.providerId && item.model === saved.model) ??
+    null;
+  const fallback = savedModel ?? eligibleModels[0] ?? null;
   if (!fallback) {
     return { mode, providerId: null, model: null, label: null };
   }
@@ -1423,7 +1435,7 @@ export async function planOrchestration(
   const inventory = await buildInventory(db);
   const domain = classifyTaskDomain(input.task);
   const preset = input.presetId ? getPreset(db, input.presetId) : null;
-  const manager = resolveManagerSelection(db, inventory, input);
+  const manager = resolveManagerSelection(db, inventory, { ...input, preset });
   // Değerlendirilmemiş modeller varsa Yönetici Ajan bunları analiz edip yetenek belleğine kaydeder ve kullanıma alır
   if (findUnevaluatedModels(inventory).length > 0) {
     await analyzeUnevaluatedModelsWithManager(db, {
@@ -1495,7 +1507,7 @@ export async function planIntervention(
   const domain = classifyTaskDomain(combinedTask);
   const preset = input.presetId ? getPreset(db, input.presetId) : null;
   const candidates = scoreCandidates(inventory, domain, preset);
-  const manager = resolveManagerSelection(db, inventory, input);
+  const manager = resolveManagerSelection(db, inventory, { ...input, preset });
   const hasExisting = Boolean(input.existingAgents && input.existingAgents.length > 0);
 
   if (candidates.length === 0) {

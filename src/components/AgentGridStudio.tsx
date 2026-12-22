@@ -3798,16 +3798,40 @@ export function AgentGridStudio({
               ← Stüdyoya Dön
             </button>
           ) : (
+            (() => {
+              const activePreset =
+                presets.find((p) => p.id === (activeTask?.presetId ?? "builtin-preset-auto")) ?? null;
+              const presetAllowsCli = !activePreset || activePreset.allowedChannels.includes("cli");
+              const orchestratorModelOptions = presetAllowsCli
+                ? modelOptions
+                : modelOptions.filter((option) => !option.providerId.startsWith("cli:"));
+              const currentModelKey = activeTask?.orchestratorModelKey ?? "auto";
+              const effectiveModelKey =
+                currentModelKey === "auto" ||
+                orchestratorModelOptions.some((option) => option.key === currentModelKey)
+                  ? currentModelKey
+                  : "auto";
+              return (
             <>
               <select
                 className="studio-select"
                 value={activeTask?.presetId ?? "builtin-preset-auto"}
                 disabled={Boolean(runningTaskId)}
                 title="Yönlendirme Preset'i"
-                onChange={(e) =>
-                  activeTask &&
-                  updateTask(activeTask.id, (t) => ({ ...t, presetId: e.target.value }))
-                }
+                onChange={(e) => {
+                  if (!activeTask) return;
+                  const nextPresetId = e.target.value;
+                  const nextPreset = presets.find((p) => p.id === nextPresetId) ?? null;
+                  const nextAllowsCli = !nextPreset || nextPreset.allowedChannels.includes("cli");
+                  updateTask(activeTask.id, (t) => ({
+                    ...t,
+                    presetId: nextPresetId,
+                    orchestratorModelKey:
+                      !nextAllowsCli && t.orchestratorModelKey.startsWith("cli:")
+                        ? "auto"
+                        : t.orchestratorModelKey,
+                  }));
+                }}
               >
                 {presets.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -3817,7 +3841,7 @@ export function AgentGridStudio({
               </select>
               <select
                 className="studio-select orchestrator-model-select"
-                value={activeTask?.orchestratorModelKey ?? "auto"}
+                value={effectiveModelKey}
                 disabled={Boolean(runningTaskId) || planning}
                 title="Orkestrasyon modeli"
                 onChange={(e) =>
@@ -3826,9 +3850,9 @@ export function AgentGridStudio({
                 }
               >
                 <option value="auto">
-                  Auto · {resolveAutoManagerLabel(orchestratorSettings, modelOptions)}
+                  Auto · {resolveAutoManagerLabel(orchestratorSettings, orchestratorModelOptions)}
                 </option>
-                {modelOptions.map((option) => (
+                {orchestratorModelOptions.map((option) => (
                   <option key={option.key} value={option.key}>
                     {option.label}
                   </option>
@@ -3876,6 +3900,8 @@ export function AgentGridStudio({
                 ?
               </button>
             </>
+              );
+            })()
           )}
         </div>
       </header>
