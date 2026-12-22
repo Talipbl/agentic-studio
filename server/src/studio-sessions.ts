@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "./db.ts";
+import { ensureProjectForWorkspace, getProject } from "./projects.ts";
 
 export type StudioNodeSnapshot = {
   id: string;
@@ -208,6 +209,32 @@ export function upsertStudioSessionSnapshot(
   const sessionId = snapshot.id.trim();
   if (!sessionId) return;
 
+  const inferredFromNodes = (() => {
+    for (const node of snapshot.nodes ?? []) {
+      const joDir =
+        node.jsonOutput && typeof node.jsonOutput.workspaceDir === "string"
+          ? node.jsonOutput.workspaceDir.trim()
+          : "";
+      if (joDir) return joDir;
+      const detail =
+        typeof node.steps?.[0]?.detail === "string" ? String(node.steps[0].detail).trim() : "";
+      if (/^([a-zA-Z]:[\\/]|\/)/.test(detail)) return detail;
+    }
+    return null;
+  })();
+  const cleanedWorkspaceDir = snapshot.workspaceDir?.trim() || inferredFromNodes;
+  let resolvedProjectId = snapshot.projectId ?? null;
+  if (resolvedProjectId && !getProject(db, resolvedProjectId)) {
+    resolvedProjectId = null;
+  }
+  if (cleanedWorkspaceDir) {
+    try {
+      resolvedProjectId = ensureProjectForWorkspace(db, cleanedWorkspaceDir).project.id;
+    } catch {
+      // ignore invalid workspace path
+    }
+  }
+
   db.exec("BEGIN TRANSACTION");
   try {
     db.prepare(
@@ -234,8 +261,8 @@ export function upsertStudioSessionSnapshot(
       snapshot.subtitle || "",
       snapshot.status || "idle",
       snapshot.updatedAt || "",
-      snapshot.projectId ?? null,
-      snapshot.workspaceDir?.trim() || null,
+      resolvedProjectId,
+      cleanedWorkspaceDir,
       snapshot.presetId || "builtin-preset-auto",
       snapshot.orchestratorModelKey || "auto",
       snapshot.selectedNodeId ?? null,

@@ -106,9 +106,11 @@ import {
   createProject,
   deleteProject,
   deleteProjectDecision,
+  ensureProjectForWorkspace,
   getProject,
   listProjectDecisions,
   listProjects,
+  syncSessionWorkspaceProjects,
   updateProject,
 } from "./projects.ts";
 import {
@@ -481,7 +483,18 @@ app.put("/cli-tools/:id/models", async (c) => {
 // ---- Projeler ve Proje Kararları ----
 
 app.get("/projects", (c) => {
+  syncSessionWorkspaceProjects(db);
   return c.json({ projects: listProjects(db) });
+});
+
+app.post("/projects/ensure-workspace", async (c) => {
+  const body = await c.req.json<{ workspaceDir?: unknown }>().catch(() => null);
+  const workspaceDir = typeof body?.workspaceDir === "string" ? body.workspaceDir.trim() : "";
+  if (!workspaceDir) {
+    throw new HttpError(400, "Çalışma klasörü gereklidir.");
+  }
+  const result = ensureProjectForWorkspace(db, workspaceDir);
+  return c.json(result, result.created ? 201 : 200);
 });
 
 app.post("/projects", async (c) => {
@@ -1339,6 +1352,7 @@ function parseExistingAgents(raw: unknown): ExistingGridAgent[] {
 }
 
 app.get("/studio/sessions", (c) => {
+  syncSessionWorkspaceProjects(db);
   return c.json({ sessions: listStudioSessions(db) });
 });
 
@@ -1366,6 +1380,7 @@ app.put("/studio/sessions/:id", async (c) => {
     status: typeof body.status === "string" ? body.status : "idle",
     updatedAt: typeof body.updatedAt === "string" ? body.updatedAt : "",
     projectId: body.projectId ?? null,
+    workspaceDir: typeof body.workspaceDir === "string" ? body.workspaceDir : null,
     presetId: typeof body.presetId === "string" ? body.presetId : "builtin-preset-auto",
     orchestratorModelKey:
       typeof body.orchestratorModelKey === "string" ? body.orchestratorModelKey : "auto",

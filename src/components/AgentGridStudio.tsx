@@ -8,6 +8,7 @@ import {
   deleteProject,
   deleteProjectDecision,
   deleteStudioSessionApi,
+  ensureProjectForWorkspace,
   executePlan,
   exportStudioTaskMarkdown,
   fetchCapabilities,
@@ -909,7 +910,25 @@ export function AgentGridStudio({
   function handleWorkspaceDirChange(dir: string) {
     onWorkspaceChange(dir);
     const cleaned = dir.trim() || null;
-    updateTask(activeTaskId, (t) => ({ ...t, workspaceDir: cleaned }));
+    const targetTaskId = activeTaskId;
+    updateTask(targetTaskId, (t) => ({ ...t, workspaceDir: cleaned }));
+    if (cleaned) {
+      void ensureProjectForWorkspace(cleaned)
+        .then(({ project, created }) => {
+          setProjects((prev) =>
+            prev.some((p) => p.id === project.id) ? prev : [project, ...prev],
+          );
+          updateTask(targetTaskId, (t) => ({
+            ...t,
+            workspaceDir: project.workspaceDir ?? cleaned,
+            projectId: project.id,
+          }));
+          if (created) {
+            pushToast("success", `Proje oluşturuldu ve sohbet bağlandı: ${project.name}`);
+          }
+        })
+        .catch(() => undefined);
+    }
   }
 
   function renameSession(taskId: string) {

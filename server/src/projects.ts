@@ -1,6 +1,21 @@
 import { randomUUID } from "node:crypto";
+import { basename, resolve } from "node:path";
 import type { AppDatabase } from "./db.ts";
 import { HttpError } from "./providers.ts";
+
+const AUTO_PROJECT_COLORS = [
+  "#3b82f6",
+  "#8b5cf6",
+  "#10b981",
+  "#f59e0b",
+  "#ec4899",
+  "#06b6d4",
+];
+
+function normalizeWorkspaceKey(dir: string): string {
+  const resolved = resolve(dir.trim());
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
 
 export type ProjectView = {
   id: string;
@@ -116,6 +131,109 @@ export function createProject(
      VALUES (?, ?, ?, ?, ?)`,
   ).run(id, name, color, workspaceDir, description);
   return getProject(db, id)!;
+}
+
+export function ensureProjectForWorkspace(
+  db: AppDatabase,
+  rawWorkspaceDir: string,
+): { project: ProjectView; created: boolean } {
+  const cleaned = rawWorkspaceDir.trim();
+  if (!cleaned) {
+    throw new HttpError(400, "Çalışma klasörü boş olamaz.");
+  }
+  const normalized = resolve(cleaned);
+  const needle = normalizeWorkspaceKey(normalized);
+  const all = listProjects(db);
+  const matched = all.find(
+    (p) => p.workspaceDir && normalizeWorkspaceKey(p.workspaceDir) === needle,
+  );
+  if (matched) {
+    return { project: matched, created: false };
+  }
+
+  const folderName = basename(normalized) || normalized;
+  const color = AUTO_PROJECT_COLORS[all.length % AUTO_PROJECT_COLORS.length];
+  const project = createProject(db, {
+    name: folderName,
+    workspaceDir: normalized,
+    color,
+  });
+  return { project, created: true };
+}
+
+function inferWorkspaceDirFromSessionNodes(db: AppDatabase, sessionId: string): string | null {
+  const nodes = db
+    .prepare(
+      `SELECT id, role, json_output, steps_json
+       FROM studio_agent_instances
+       WHERE session_id = ?`,
+    )
+    .all(sessionId) as Array<{
+    id: string;
+    role: string;
+    json_output: string;
+    steps_json: string;
+  }>;
+
+  const ordered = [
+    ...nodes.filter((n) => n.role === "Tetikleyici" || n.id.endsWith("_trig")),
+    ...nodes.filter((n) => n.role !== "Tetikleyici" && !n.id.endsWith("_trig")),
+  ];
+
+  for (const node of ordered) {
+    try {
+      const jsonOutput = JSON.parse(node.json_output || "{}") as Record<string, unknown>;
+      if (typeof jsonOutput.workspaceDir === "string" && jsonOutput.workspaceDir.trim()) {
+        return jsonOutput.workspaceDir.trim();
+      }
+    } catch {
+      // ignore malformed node payload
+    }
+    try {
+      const steps = JSON.parse(node.steps_json || "[]") as Array<{ detail?: unknown }>;
+      const detail = typeof steps[0]?.detail === "string" ? steps[0].detail.trim() : "";
+      if (/^([a-zA-Z]:[\\/]|\/)/.test(detail)) {
+        return detail;
+      }
+    } catch {
+      // ignore malformed steps payload
+    }
+  }
+  return null;
+}
+
+export function syncSessionWorkspaceProjects(db: AppDatabase): void {
+  const rows = db
+    .prepare(`SELECT id, project_id, workspace_dir FROM studio_sessions`)
+    .all() as Array<{ id: string; project_id: string | null; workspace_dir: string | null }>;
+
+  for (const row of rows) {
+    let workspaceDir = row.workspace_dir?.trim() || "";
+    if (!workspaceDir) {
+      workspaceDir = inferWorkspaceDirFromSessionNodes(db, row.id) ?? "";
+      if (workspaceDir) {
+        db.prepare("UPDATE studio_sessions SET workspace_dir = ? WHERE id = ?").run(
+          workspaceDir,
+          row.id,
+        );
+      }
+    }
+    if (!workspaceDir) {
+      if (row.project_id && !getProject(db, row.project_id)) {
+        db.prepare("UPDATE studio_sessions SET project_id = NULL WHERE id = ?").run(row.id);
+      }
+      continue;
+    }
+
+    try {
+      const { project } = ensureProjectForWorkspace(db, workspaceDir);
+      if (row.project_id !== project.id) {
+        db.prepare("UPDATE studio_sessions SET project_id = ? WHERE id = ?").run(project.id, row.id);
+      }
+    } catch {
+      // ignore invalid legacy paths
+    }
+  }
 }
 
 export function updateProject(

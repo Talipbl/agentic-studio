@@ -1174,6 +1174,15 @@ export function createProject(input: {
   return request("/projects", { method: "POST", body: JSON.stringify(input) });
 }
 
+export function ensureProjectForWorkspace(
+  workspaceDir: string,
+): Promise<{ project: Project; created: boolean }> {
+  return request("/projects/ensure-workspace", {
+    method: "POST",
+    body: JSON.stringify({ workspaceDir }),
+  });
+}
+
 export function updateProject(
   id: string,
   input: {
