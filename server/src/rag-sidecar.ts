@@ -23,6 +23,51 @@ type SidecarJob = {
 
 let child: ChildProcess | null = null;
 let starting: Promise<boolean> | null = null;
+let consecutiveRestartFailures = 0;
+const MAX_RESTART_ATTEMPTS = 3;
+let alertHandler: ((event: { kind: "down" | "recovered"; message: string }) => void) | null = null;
+
+export function setSidecarAlertHandler(
+  handler: ((event: { kind: "down" | "recovered"; message: string }) => void) | null,
+): void {
+  alertHandler = handler;
+}
+
+export function resetSidecarRestartCounter(): void {
+  consecutiveRestartFailures = 0;
+}
+
+/**
+ * Yan servisin sağlığını kontrol eder; erişilemezse en fazla 3 kez kontrollü yeniden başlatır.
+ */
+export async function checkAndRecoverRagSidecar(): Promise<boolean> {
+  if (process.env.MAR_RAG_SIDECAR === "0") {
+    return false;
+  }
+  const health = await getRagSidecarHealth();
+  if (health.reachable) {
+    if (consecutiveRestartFailures > 0) {
+      consecutiveRestartFailures = 0;
+      alertHandler?.({ kind: "recovered", message: "Python RAG yan servisi yeniden erişilebilir." });
+    }
+    return true;
+  }
+  if (consecutiveRestartFailures >= MAX_RESTART_ATTEMPTS) {
+    return false;
+  }
+  consecutiveRestartFailures += 1;
+  alertHandler?.({
+    kind: "down",
+    message: `Python RAG yan servisine ulaşılamıyor; yeniden başlatma denemesi (${consecutiveRestartFailures}/${MAX_RESTART_ATTEMPTS}).`,
+  });
+  stopRagSidecar();
+  const ok = await ensureRagSidecar();
+  if (ok) {
+    consecutiveRestartFailures = 0;
+    alertHandler?.({ kind: "recovered", message: "Python RAG yan servisi otomatik olarak kurtarıldı." });
+  }
+  return ok;
+}
 
 function projectRoot(): string {
   return join(dirname(fileURLToPath(import.meta.url)), "..", "..");

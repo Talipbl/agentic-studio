@@ -227,3 +227,29 @@ export function listPersistedPendingApprovals(db: AppDatabase): PendingApprovalV
   }
   return views;
 }
+
+/**
+ * Sunucu yeniden başlatıldığında önceki oturumda `running` kalan orkestrasyonları
+ * `interrupted` durumuna çeker; böylece son checkpoint'ten devam ettirilebilirler.
+ */
+export function recoverStaleRunningOrchestrationRuns(db: AppDatabase): string[] {
+  const rows = db
+    .prepare("SELECT run_id FROM lg_orchestration_runs WHERE status = 'running'")
+    .all() as Array<{ run_id: string }>;
+  if (rows.length === 0) {
+    return [];
+  }
+  db.prepare(
+    `UPDATE lg_orchestration_runs
+     SET status = 'interrupted',
+         updated_at = datetime('now')
+     WHERE status = 'running'`,
+  ).run();
+  db.prepare(
+    `UPDATE orchestration_runs
+     SET status = 'interrupted',
+         error_summary = COALESCE(error_summary, 'Sunucu yeniden başlatıldığı için kesildi')
+     WHERE status = 'running'`,
+  ).run();
+  return rows.map((r) => r.run_id);
+}

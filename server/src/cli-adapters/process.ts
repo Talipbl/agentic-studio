@@ -120,7 +120,64 @@ export async function findBinary(binary: string, envOverrideKey?: string): Promi
   return null;
 }
 
+const MAX_CLI_RETRIES = 2;
+const CLI_RETRY_DELAYS_MS = [500, 1200];
+
+function isTransientCliFailure(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("zaman aşımı") ||
+    lower.includes("timeout") ||
+    lower.includes("econnreset") ||
+    lower.includes("etimedout") ||
+    lower.includes("network") ||
+    lower.includes("502") ||
+    lower.includes("503") ||
+    lower.includes("504") ||
+    lower.includes("rate limit")
+  );
+}
+
 export async function* spawnStream(
+  binPath: string,
+  args: string[],
+  options: {
+    cwd: string;
+    stdinText?: string;
+    signal: AbortSignal;
+    timeoutMs?: number;
+    maxRetries?: number;
+  },
+): AsyncGenerator<CliRunEvent> {
+  const maxRetries = options.maxRetries ?? MAX_CLI_RETRIES;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    let emittedOutput = false;
+    let transientError: string | null = null;
+    for await (const event of spawnStreamOnce(binPath, args, options)) {
+      if (event.type === "delta" && event.text) {
+        emittedOutput = true;
+      }
+      if (
+        event.type === "error" &&
+        !emittedOutput &&
+        !options.signal.aborted &&
+        attempt < maxRetries &&
+        isTransientCliFailure(event.message)
+      ) {
+        transientError = event.message;
+        break;
+      }
+      yield event;
+    }
+    if (!transientError) {
+      return;
+    }
+    const delay = CLI_RETRY_DELAYS_MS[attempt] ?? 1200;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+}
+
+async function* spawnStreamOnce(
   binPath: string,
   args: string[],
   options: {

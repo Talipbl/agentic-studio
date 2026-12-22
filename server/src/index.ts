@@ -53,6 +53,7 @@ import {
 } from "./hooks/index.ts";
 import {
   describeApproval,
+  initApprovalsStore,
   listPendingApprovals,
   requestApproval,
   resolveApproval,
@@ -148,6 +149,7 @@ import {
   findInterruptedRunByApprovalId,
   listInterruptedOrchestrationRuns,
   listPersistedPendingApprovals,
+  recoverStaleRunningOrchestrationRuns,
 } from "./graphs/hitl-store.ts";
 import {
   DOMAIN_LABELS,
@@ -179,6 +181,7 @@ import {
   cancelDetachedRun,
   getDetachedRunRecord,
   getLatestSessionRunRecord,
+  listActiveDetachedRuns,
   startDetachedOrchestration,
   startDetachedOrchestrationResume,
   subscribeToDetachedRun,
@@ -207,10 +210,28 @@ import {
 } from "./rag.ts";
 import {
   RAG_SIDECAR_URL,
+  checkAndRecoverRagSidecar,
   ensureRagSidecar,
   getRagSidecarHealth,
+  setSidecarAlertHandler,
   stopRagSidecar,
 } from "./rag-sidecar.ts";
+import {
+  buildOpsSummary,
+  listOrchestrationRunHistory,
+  listRunSpans,
+  logStructured,
+  recordSpan,
+} from "./telemetry.ts";
+import { SpanKind as OtelSpanKind, SpanStatusCode } from "@opentelemetry/api";
+import {
+  getOtelStatus,
+  initOpenTelemetry,
+  shutdownOpenTelemetry,
+  withOtelSpan,
+} from "./otel.ts";
+import { listOtelTraces } from "./otel-trace-store.ts";
+import { startEmbeddedOtlpReceiver, stopEmbeddedOtlpReceiver } from "./otel-receiver.ts";
 
 const host = process.env.MAR_HOST ?? "127.0.0.1";
 const port = Number(process.env.MAR_PORT ?? "47821");
@@ -225,6 +246,72 @@ const db = openDatabase(dbPath);
 seedDefaultAgents(db);
 seedDefaultWorkflows(db);
 seedDefaultPresets(db);
+
+const otelDisabled = process.env.MAR_OTEL_ENABLED?.trim() === "0";
+const customOtlpEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim();
+if (!otelDisabled && !customOtlpEndpoint) {
+  void startEmbeddedOtlpReceiver().then((receiver) => {
+    const otelStatus = initOpenTelemetry({
+      enabled: true,
+      endpoint: receiver.endpoint,
+      receiverMode: receiver.started ? "embedded" : receiver.externalDetected ? "external" : "embedded",
+    });
+    logStructured({
+      level: "info",
+      event: "otel_initialized",
+      meta: {
+        endpoint: otelStatus.endpoint,
+        serviceName: otelStatus.serviceName,
+        receiverMode: otelStatus.receiverMode,
+      },
+    });
+  });
+} else {
+  const otelStatus = initOpenTelemetry();
+  if (otelStatus.enabled) {
+    logStructured({
+      level: "info",
+      event: "otel_initialized",
+      meta: {
+        endpoint: otelStatus.endpoint,
+        serviceName: otelStatus.serviceName,
+        receiverMode: otelStatus.receiverMode,
+      },
+    });
+  }
+}
+
+const restoredApprovals = initApprovalsStore(db);
+const recoveredRunIds = recoverStaleRunningOrchestrationRuns(db);
+if (restoredApprovals.length > 0 || recoveredRunIds.length > 0) {
+  logStructured({
+    level: "info",
+    event: "startup_recovery",
+    meta: {
+      restoredApprovals: restoredApprovals.length,
+      recoveredInterruptedRuns: recoveredRunIds.length,
+    },
+  });
+}
+
+setSidecarAlertHandler((ev) => {
+  logStructured({
+    level: ev.kind === "down" ? "warn" : "info",
+    event: ev.kind === "down" ? "rag_sidecar_down" : "rag_sidecar_recovered",
+    message: ev.message,
+  });
+  try {
+    createNotification(db, {
+      kind: ev.kind === "down" ? "error" : "info",
+      title: ev.kind === "down" ? "RAG yan servisi kesildi" : "RAG yan servisi kurtarıldı",
+      body: ev.message,
+      sourceType: "rag_sidecar",
+      sourceId: null,
+    });
+  } catch {
+    // yoksay
+  }
+});
 
 const app = new Hono();
 
@@ -269,6 +356,35 @@ app.use(
   }),
 );
 
+// Yoklama ve sağlık uçları iz listesini doldurmasın diye izlenmez.
+const UNTRACED_PATH_PREFIXES = ["/health", "/ops/", "/orchestrator/runs/interrupted"];
+
+app.use("*", async (c, next) => {
+  if (UNTRACED_PATH_PREFIXES.some((prefix) => c.req.path.startsWith(prefix))) {
+    await next();
+    return;
+  }
+  await withOtelSpan(
+    `HTTP ${c.req.method} ${c.req.path}`,
+    {
+      "http.request.method": c.req.method,
+      "url.path": c.req.path,
+    },
+    async (span) => {
+      await next();
+      if (span) {
+        const status = c.res.status;
+        span.setAttribute("http.response.status_code", status);
+        c.header("X-Trace-Id", span.spanContext().traceId);
+        if (status >= 500) {
+          span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${status}` });
+        }
+      }
+    },
+    OtelSpanKind.SERVER,
+  );
+});
+
 app.onError((error, c) => {
   const friendly = formatFriendlyError(error);
   if (error instanceof HttpError) {
@@ -282,7 +398,12 @@ app.onError((error, c) => {
       error.status as 400 | 404 | 502,
     );
   }
-  console.error(error);
+  logStructured({
+    level: "error",
+    event: "unhandled_http_error",
+    message: error instanceof Error ? error.message : String(error),
+    meta: { path: c.req.path, method: c.req.method, code: friendly.code },
+  });
   return c.json(
     {
       error: `${friendly.title}: ${friendly.message}`,
@@ -311,6 +432,47 @@ app.get("/health", async (c) => {
       engine: rag.reachable ? rag.engine ?? "llamaindex-chroma" : "sqlite-fts",
       embedding: rag.reachable ? rag.embedding ?? "all-MiniLM-L6-v2" : "local",
     },
+  });
+});
+
+// ---- Operasyon ve Gözlemlenebilirlik (Dilim 1) ----
+
+app.get("/ops/summary", async (c) => {
+  const rag = await getRagSidecarHealth();
+  const activeRuns = listActiveDetachedRuns();
+  const interrupted = listInterruptedOrchestrationRuns(db, 30);
+  const summary = buildOpsSummary(db, {
+    activeRuns: activeRuns.length,
+    queueDepth: interrupted.length,
+    sidecar: {
+      reachable: rag.reachable,
+      engine: rag.reachable ? rag.engine ?? "llamaindex-chroma" : "sqlite-fts",
+      embedding: rag.reachable ? rag.embedding ?? "all-MiniLM-L6-v2" : "local",
+    },
+  });
+  return c.json({
+    ...summary,
+    activeRunDetails: activeRuns,
+    interruptedCount: interrupted.length,
+  });
+});
+
+app.get("/ops/runs", (c) => {
+  const limit = Number(c.req.query("limit") ?? "40");
+  return c.json({ runs: listOrchestrationRunHistory(db, Number.isFinite(limit) ? limit : 40) });
+});
+
+app.get("/ops/runs/:runId/spans", (c) => {
+  const runId = c.req.param("runId");
+  return c.json({ runId, spans: listRunSpans(db, runId) });
+});
+
+app.get("/ops/otel/traces", (c) => {
+  const limit = Number(c.req.query("limit") ?? "30");
+  const safeLimit = Number.isFinite(limit) ? Math.min(Math.max(limit, 1), 100) : 30;
+  return c.json({
+    enabled: getOtelStatus().enabled,
+    traces: listOtelTraces(safeLimit),
   });
 });
 
@@ -2178,6 +2340,11 @@ app.post("/chats/:id/messages", async (c) => {
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
         let roundText = "";
         const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
+        const llmStartedAt = Date.now();
+        let usage: { tokensIn: number | null; tokensOut: number | null } = {
+          tokensIn: null,
+          tokensOut: null,
+        };
 
         const generator = streamCompletion(
           provider,
@@ -2185,6 +2352,9 @@ app.post("/chats/:id/messages", async (c) => {
           history,
           c.req.raw.signal,
           toolDefs.length > 0 ? toolDefs : undefined,
+          (u) => {
+            usage = u;
+          },
         );
 
         for await (const chunk of generator) {
@@ -2195,6 +2365,22 @@ app.post("/chats/:id/messages", async (c) => {
           } else if (chunk.type === "tool_call") {
             toolCalls.push(chunk.call);
           }
+        }
+
+        try {
+          recordSpan(db, {
+            runId: chatId,
+            kind: "llm",
+            name: `chat_round_${round + 1}`,
+            status: "ok",
+            provider: provider.name,
+            model,
+            tokensIn: usage.tokensIn,
+            tokensOut: usage.tokensOut,
+            latencyMs: Date.now() - llmStartedAt,
+          });
+        } catch {
+          // yoksay
         }
 
         if (toolCalls.length === 0) {
@@ -2356,17 +2542,44 @@ const server = serve(
     port,
   },
   (info) => {
-    console.log(`Arka uç hazır: http://${info.address}:${info.port}`);
+    logStructured({
+      level: "info",
+      event: "server_ready",
+      message: `Arka uç hazır: http://${info.address}:${info.port}`,
+    });
     void ensureRagSidecar().then((ok) => {
-      console.log(ok ? `Python RAG yan servisi hazır: ${RAG_SIDECAR_URL}` : "Python RAG yok; Node SQLite FTS kullanılacak.");
+      logStructured({
+        level: ok ? "info" : "warn",
+        event: "rag_sidecar_init",
+        message: ok
+          ? `Python RAG yan servisi hazır: ${RAG_SIDECAR_URL}`
+          : "Python RAG yok; Node SQLite FTS kullanılacak.",
+      });
     });
     checkDueRecurringTasks(db);
     recurringTimer = setInterval(() => {
       try {
         checkDueRecurringTasks(db);
       } catch (err) {
-        console.error("Tekrarlayan görev kontrolü hatası:", err);
+        const message = err instanceof Error ? err.message : String(err);
+        logStructured({
+          level: "error",
+          event: "recurring_task_check_failed",
+          message,
+        });
+        try {
+          createNotification(db, {
+            kind: "error",
+            title: "Tekrarlayan görev kontrolü başarısız",
+            body: message.slice(0, 140),
+            sourceType: "recurring",
+            sourceId: null,
+          });
+        } catch {
+          // yoksay
+        }
       }
+      void checkAndRecoverRagSidecar().catch(() => undefined);
     }, 60_000);
   },
 );
@@ -2387,9 +2600,12 @@ function shutdown() {
     recurringTimer = null;
   }
   stopRagSidecar();
+  stopEmbeddedOtlpReceiver();
   server.close();
   db.close();
-  process.exit(0);
+  void shutdownOpenTelemetry()
+    .catch(() => undefined)
+    .finally(() => process.exit(0));
 }
 
 process.on("SIGINT", shutdown);

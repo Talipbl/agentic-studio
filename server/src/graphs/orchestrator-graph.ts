@@ -60,6 +60,7 @@ import {
   upsertOrchestrationRunRecord,
   type ManagerActionInterruptPayload,
 } from "./hitl-store.ts";
+import { logStructured, recordSpan } from "../telemetry.ts";
 
 type StepState = "pending" | "waiting" | "running" | "done" | "stopped" | "error";
 
@@ -143,6 +144,10 @@ export type ExecuteOrchestrationInput = {
    * sunucu yeniden başlatması sonrası bile `Command({ resume })` ile devam ettirir.
    */
   resumeValue?: { approved: boolean };
+  /**
+   * Çökme sonrası kurtarma: bekleyen HITL onayı olmadan son SQLite checkpoint'ten devam eder.
+   */
+  resumeFromCheckpoint?: boolean;
   /**
    * Test veya asenkron onay modları için: `interrupt()` tetiklendiğinde bellek içi bekleme
    * açmadan akışı duraklatılmış (`interrupted`) durumda bırakıp çıkar.
@@ -1140,6 +1145,19 @@ export async function executeOrchestrationGraph(
         existingTel.status = "done";
         recordFinal(idx, "done", { name: step.name, output: stepOutput, status: "done" });
         emitFromNode(config, { type: "step_done", stepIndex: idx, output: stepOutput, latencyMs });
+        try {
+          recordSpan(db, {
+            runId,
+            kind: "step",
+            name: step.name,
+            status: "ok",
+            provider: step.providerId ?? step.targetType,
+            model: step.model ?? step.targetId,
+            latencyMs,
+          });
+        } catch {
+          // telemetri hatası akışı etkilemesin
+        }
 
         // Kalite kapısı: doğrulama adımı BAŞARISIZ ise otomatik düzeltme adımı eklenir
         if (
@@ -1310,6 +1328,30 @@ export async function executeOrchestrationGraph(
         existingTel.status = "error";
         recordFinal(idx, "error", { name: step.name, output: `Hata: ${message}`, status: "error" });
         emitFromNode(config, { type: "step_error", stepIndex: idx, message, latencyMs });
+        try {
+          recordSpan(db, {
+            runId,
+            kind: "step",
+            name: step.name,
+            status: "error",
+            provider: step.providerId ?? step.targetType,
+            model: step.model ?? step.targetId,
+            latencyMs,
+            error: message,
+          });
+        } catch {
+          // yoksay
+        }
+        logStructured({
+          level: "error",
+          event: "orchestration_step_error",
+          runId,
+          stepId: step.id,
+          durationMs: latencyMs,
+          provider: step.providerId ?? step.targetType,
+          model: step.model ?? step.targetId,
+          message,
+        });
 
         const recorded = recordTaskEvaluation(db, {
           sessionId: plan.planId,
@@ -1614,7 +1656,7 @@ export async function executeOrchestrationGraph(
   const checkpointer = getSqliteCheckpointer(db);
 
   // Resume durumunda önceki checkpoint'ten paylaşımlı çalışma zamanı state'ini geri yükle
-  if (input.resumeValue !== undefined) {
+  if (input.resumeValue !== undefined || input.resumeFromCheckpoint) {
     clearOrchestrationRunInterrupt(db, runId);
     const saved = await checkpointer.getTuple({ configurable: { thread_id: runId } });
     const cv = saved?.checkpoint.channel_values as Record<string, unknown> | undefined;
@@ -2017,9 +2059,11 @@ export async function executeOrchestrationGraph(
   try {
     type GraphStreamInput = Parameters<typeof graph.stream>[0];
     let nextInput: GraphStreamInput =
-      input.resumeValue !== undefined
-        ? (new Command({ resume: input.resumeValue }) as GraphStreamInput)
-        : { runId, workspaceDir };
+      input.resumeFromCheckpoint
+        ? (null as unknown as GraphStreamInput)
+        : input.resumeValue !== undefined
+          ? (new Command({ resume: input.resumeValue }) as GraphStreamInput)
+          : { runId, workspaceDir };
 
     while (true) {
       let pendingInterrupt: ManagerActionInterruptPayload | null = null;
@@ -2134,6 +2178,11 @@ export async function resumeInterruptedOrchestration(
     return false;
   }
 
+  const isCrashRecovery = !persisted.pendingApproval;
+  if (isCrashRecovery) {
+    clearOrchestrationRunInterrupt(db, runId);
+  }
+
   await executeOrchestrationGraph(
     db,
     {
@@ -2148,7 +2197,8 @@ export async function resumeInterruptedOrchestration(
       existingAgents: persisted.existingAgents,
       interventionNote: persisted.interventionNote,
       signal: options.signal,
-      resumeValue: { approved: options.approved },
+      resumeValue: isCrashRecovery ? undefined : { approved: options.approved },
+      resumeFromCheckpoint: isCrashRecovery,
       detachOnInterrupt: options.detachOnInterrupt,
     },
     onEvent,

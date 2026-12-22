@@ -176,6 +176,53 @@ function parseToolArgs(raw: unknown): Record<string, unknown> {
   return {};
 }
 
+export type StreamUsage = {
+  tokensIn: number | null;
+  tokensOut: number | null;
+};
+
+const MAX_LLM_RETRIES = 2;
+const LLM_RETRY_DELAYS_MS = [400, 1000];
+
+function isTransientLlmError(error: unknown): boolean {
+  if (error instanceof HttpError) {
+    return error.status === 429 || error.status === 502 || error.status === 503 || error.status === 504;
+  }
+  if (error instanceof Error) {
+    const msg = error.message.toLowerCase();
+    return (
+      msg.includes("fetch failed") ||
+      msg.includes("timeout") ||
+      msg.includes("econnreset") ||
+      msg.includes("econnrefused") ||
+      msg.includes("socket") ||
+      msg.includes("network")
+    );
+  }
+  return false;
+}
+
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<Response> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fetchWithTimeout(url, init, timeoutMs);
+    } catch (error) {
+      if (signal.aborted || attempt >= MAX_LLM_RETRIES || !isTransientLlmError(error)) {
+        throw error;
+      }
+      const delay = LLM_RETRY_DELAYS_MS[attempt] ?? 1000;
+      attempt += 1;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
 // Sağlayıcıya giden akışı ortak bir dizi olarak üretir: metin parçaları ve araç çağrıları.
 export async function* streamCompletion(
   provider: ProviderRecord,
@@ -183,6 +230,7 @@ export async function* streamCompletion(
   messages: ChatTurn[],
   signal: AbortSignal,
   tools?: ToolDefinition[],
+  onUsage?: (usage: StreamUsage) => void,
 ): AsyncGenerator<StreamChunk> {
   const hasTools = Boolean(tools && tools.length > 0);
 
@@ -215,7 +263,7 @@ export async function* streamCompletion(
       payload.tools = tools;
     }
 
-    const response = await fetchWithTimeout(
+    const response = await fetchWithRetry(
       `${provider.baseUrl}/api/chat`,
       {
         method: "POST",
@@ -224,6 +272,7 @@ export async function* streamCompletion(
         signal,
       },
       120_000,
+      signal,
     );
     for await (const line of readLines(response)) {
       const chunk = JSON.parse(line) as {
@@ -233,6 +282,8 @@ export async function* streamCompletion(
         };
         done?: boolean;
         error?: string;
+        prompt_eval_count?: number;
+        eval_count?: number;
       };
       if (chunk.error) {
         throw new HttpError(502, chunk.error);
@@ -256,6 +307,12 @@ export async function* streamCompletion(
         }
       }
       if (chunk.done) {
+        if (onUsage && (chunk.prompt_eval_count !== undefined || chunk.eval_count !== undefined)) {
+          onUsage({
+            tokensIn: typeof chunk.prompt_eval_count === "number" ? chunk.prompt_eval_count : null,
+            tokensOut: typeof chunk.eval_count === "number" ? chunk.eval_count : null,
+          });
+        }
         return;
       }
     }
@@ -271,7 +328,7 @@ export async function* streamCompletion(
     payload.tools = tools;
   }
 
-  const response = await fetchWithTimeout(
+  const response = await fetchWithRetry(
     `${provider.baseUrl}/chat/completions`,
     {
       method: "POST",
@@ -280,6 +337,7 @@ export async function* streamCompletion(
       signal,
     },
     120_000,
+    signal,
   );
 
   const pendingCalls = new Map<number, { id: string; name: string; argsText: string }>();
@@ -303,8 +361,15 @@ export async function* streamCompletion(
           }>;
         };
       }>;
+      usage?: { prompt_tokens?: number; completion_tokens?: number };
       error?: { message?: string };
     };
+    if (chunk.usage && onUsage) {
+      onUsage({
+        tokensIn: typeof chunk.usage.prompt_tokens === "number" ? chunk.usage.prompt_tokens : null,
+        tokensOut: typeof chunk.usage.completion_tokens === "number" ? chunk.usage.completion_tokens : null,
+      });
+    }
     if (chunk.error) {
       throw new HttpError(502, chunk.error.message ?? "Sağlayıcı hatası");
     }

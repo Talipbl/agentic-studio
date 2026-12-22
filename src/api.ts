@@ -1761,3 +1761,123 @@ export function testHook(input: {
 }): Promise<{ result: HookTestResult }> {
   return request("/hooks/test", { method: "POST", body: JSON.stringify(input) });
 }
+
+// ---- Operasyon ve Gözlemlenebilirlik (Dilim 1) ----
+
+export type RunSpanRecord = {
+  id: string;
+  runId: string;
+  parentSpanId: string | null;
+  kind: "plan" | "step" | "llm" | "tool" | "cli";
+  name: string;
+  status: "ok" | "error" | "stopped" | "running";
+  provider: string | null;
+  model: string | null;
+  tokensIn: number | null;
+  tokensOut: number | null;
+  latencyMs: number;
+  error: string | null;
+  createdAt: string;
+};
+
+export type OrchestrationRunHistoryItem = {
+  runId: string;
+  sessionId: string | null;
+  task: string;
+  status: string;
+  startedAt: string;
+  finishedAt: string | null;
+  errorSummary: string | null;
+};
+
+export type OpsSummaryResponse = {
+  activeRuns: number;
+  queueDepth: number;
+  interruptedCount: number;
+  otel?: {
+    enabled: boolean;
+    endpoint: string;
+    serviceName: string;
+    exportedSpans: number;
+    receiverMode?: "embedded" | "external" | "disabled";
+  };
+  sidecar: {
+    reachable: boolean;
+    engine: string;
+    embedding: string;
+  };
+  last24h: {
+    totalRuns: number;
+    failedRuns: number;
+    errorRate: number;
+    p50StepLatencyMs: number;
+    p95StepLatencyMs: number;
+    totalSpans: number;
+  };
+  recentRuns: OrchestrationRunHistoryItem[];
+  recentErrors: RunSpanRecord[];
+};
+
+export type InterruptedRunView = {
+  runId: string;
+  studioSessionId: string | null;
+  task: string;
+  status: string;
+  pendingApproval: {
+    approvalId: string;
+    summary: string;
+  } | null;
+  updatedAt: string;
+};
+
+export function fetchOpsSummary(): Promise<OpsSummaryResponse> {
+  return request("/ops/summary");
+}
+
+export function fetchRunSpans(runId: string): Promise<{ runId: string; spans: RunSpanRecord[] }> {
+  return request(`/ops/runs/${encodeURIComponent(runId)}/spans`);
+}
+
+export type OtelTraceSpan = {
+  spanId: string;
+  parentSpanId: string | null;
+  name: string;
+  kind: string;
+  serviceName: string;
+  status: "unset" | "ok" | "error";
+  statusMessage: string | null;
+  depth: number;
+  offsetMs: number;
+  durationMs: number;
+  attributes: Record<string, string | number | boolean>;
+};
+
+export type OtelTraceSummary = {
+  traceId: string;
+  rootName: string;
+  serviceName: string;
+  startedAt: string;
+  startMs: number;
+  durationMs: number;
+  spanCount: number;
+  hasError: boolean;
+  spans: OtelTraceSpan[];
+};
+
+export function fetchOtelTraces(limit = 30): Promise<{ enabled: boolean; traces: OtelTraceSummary[] }> {
+  return request(`/ops/otel/traces?limit=${limit}`);
+}
+
+export function fetchInterruptedRuns(): Promise<{ runs: InterruptedRunView[] }> {
+  return request("/orchestrator/runs/interrupted");
+}
+
+export function resumeInterruptedRun(
+  runId: string,
+  approved = true,
+): Promise<{ ok: boolean; runId: string }> {
+  return request(`/orchestrator/runs/${encodeURIComponent(runId)}/resume`, {
+    method: "POST",
+    body: JSON.stringify({ approved }),
+  });
+}

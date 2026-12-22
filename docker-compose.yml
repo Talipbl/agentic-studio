@@ -35,6 +35,9 @@ services:
       MAR_RAG_URL: http://rag:47822
       MAR_OLLAMA_URL: ${MAR_OLLAMA_URL:-http://host.docker.internal:11434}
       MAR_CORS_ORIGINS: ${MAR_CORS_ORIGINS:-http://localhost:1420,http://127.0.0.1:1420}
+      MAR_OTEL_ENABLED: ${MAR_OTEL_ENABLED:-1}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-agentic-studio-server}
     ports:
       - "${MAR_PORT:-47821}:47821"
     volumes:
@@ -56,6 +59,14 @@ services:
         condition: service_healthy
     ports:
       - "${FRONTEND_PORT:-1420}:1420"
+
+  jaeger:
+    image: jaegertracing/jaeger:2
+    container_name: multi-agent-rag-jaeger
+    restart: unless-stopped
+    ports:
+      - "${JAEGER_UI_PORT:-16686}:16686"
+      - "${OTLP_HTTP_PORT:-4318}:4318"
 
 volumes:
   server-data:

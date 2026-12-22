@@ -56,6 +56,14 @@ docker compose up --build -d
 
 Durdurmak için `docker compose down` (veriler `server-data`, `rag-data`, `rag-cache` volume'larında kalıcıdır).
 
+## Yerel OpenTelemetry (İzleme)
+
+OpenTelemetry tracing uygulama ile birlikte **otomatik** olarak ayağa kalkar:
+
+- **Masaüstü / yerel (`npm run tauri:dev` veya `npm run server`):** Yerleşik OTLP/HTTP alıcısı `127.0.0.1:4318` üzerinde otomatik başlar. Port `4318` üzerinde zaten harici bir alıcı (`otel-desktop-viewer`, `otel-gui` veya Jaeger) çalışıyorsa doğrudan ona bağlanır.
+- **Docker (`docker compose up --build -d`):** `jaeger` servisi (`http://localhost:16686`) diğer servislerle birlikte otomatik başlar.
+- Kapatmak için `MAR_OTEL_ENABLED=0` verilebilir. Durum ve span sayısı arayüzdeki **Operasyon** (`Ctrl+7`) panelinden izlenebilir.
+
 ## Komut Hook Sistemi
 
 Ajan, araç, CLI ve orkestrasyon olaylarında özel komut/script çalıştırmak için JSON tabanlı hook dosyaları tanımlanabilir:

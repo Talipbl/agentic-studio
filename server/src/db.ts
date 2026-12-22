@@ -440,6 +440,51 @@ CREATE TABLE IF NOT EXISTS lg_orchestration_runs (
 
 CREATE INDEX IF NOT EXISTS lg_orchestration_runs_status ON lg_orchestration_runs(status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS lg_orchestration_runs_approval ON lg_orchestration_runs(pending_approval_id);
+
+CREATE TABLE IF NOT EXISTS run_spans (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  parent_span_id TEXT,
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'ok',
+  provider TEXT,
+  model TEXT,
+  tokens_in INTEGER,
+  tokens_out INTEGER,
+  latency_ms INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS run_spans_run_created ON run_spans(run_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS run_spans_kind_created ON run_spans(kind, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS orchestration_runs (
+  run_id TEXT PRIMARY KEY,
+  session_id TEXT,
+  task TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'running',
+  started_at TEXT NOT NULL DEFAULT (datetime('now')),
+  finished_at TEXT,
+  error_summary TEXT
+);
+
+CREATE INDEX IF NOT EXISTS orchestration_runs_started ON orchestration_runs(started_at DESC);
+
+CREATE TABLE IF NOT EXISTS pending_approvals (
+  id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  args_json TEXT NOT NULL DEFAULT '{}',
+  summary TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  resolved_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS pending_approvals_status_exp ON pending_approvals(status, expires_at);
 `;
 
 export function resolveDatabasePath(): string {
@@ -524,7 +569,7 @@ export function openDatabase(dbPath = resolveDatabasePath()): AppDatabase {
   db.prepare(
     `INSERT INTO settings (key, value) VALUES (?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
-  ).run("schema_version", "12");
+  ).run("schema_version", "13");
   return db;
 }
 

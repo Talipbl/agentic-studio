@@ -15,6 +15,11 @@ import {
 } from "./graphs/orchestrator-graph.ts";
 import { getPersistedOrchestrationRun } from "./graphs/hitl-store.ts";
 import type { StepTelemetry } from "./supervisor.ts";
+import {
+  finishOrchestrationRunHistory,
+  logStructured,
+  upsertOrchestrationRunHistory,
+} from "./telemetry.ts";
 
 export type SequencedOrchestrationEvent = {
   seq: number;
@@ -165,6 +170,22 @@ export function startDetachedOrchestration(
   if (studioSessionId) {
     latestRunIdBySession.set(studioSessionId, runId);
   }
+  try {
+    upsertOrchestrationRunHistory(db, {
+      runId,
+      sessionId: studioSessionId,
+      task: initialTask,
+      status: "running",
+    });
+  } catch {
+    // geçmiş tablosu yazılamasa bile akış sürer
+  }
+  logStructured({
+    level: "info",
+    event: "orchestration_run_started",
+    runId,
+    sessionId: studioSessionId,
+  });
 
   // SSE açılır açılmaz istemciye anında run_started (+ planlama gerekiyorsa manager_planning) gönder
   appendEvent(rec, { type: "run_started", runId });
@@ -180,6 +201,7 @@ export function startDetachedOrchestration(
 
   void (async () => {
     let terminalStatus: DetachedRunStatus = "completed";
+    let errorSummary: string | null = null;
     let sawTerminalEvent = false;
     try {
       let resolvedPlan = input.plan ?? null;
@@ -205,6 +227,16 @@ export function startDetachedOrchestration(
           resolvedInterventionNote = planned.interventionNote;
         }
         rec.task = resolvedPlan.task;
+        try {
+          upsertOrchestrationRunHistory(db, {
+            runId,
+            sessionId: studioSessionId,
+            task: resolvedPlan.task,
+            status: "running",
+          });
+        } catch {
+          // yoksay
+        }
       }
 
       await executeOrchestrationGraph(
@@ -263,6 +295,14 @@ export function startDetachedOrchestration(
     } catch (error) {
       terminalStatus = controller.signal.aborted ? "stopped" : "failed";
       const message = error instanceof Error ? error.message : "Orkestrasyon akışı hata verdi.";
+      errorSummary = message;
+      logStructured({
+        level: "error",
+        event: "orchestration_run_failed",
+        runId,
+        sessionId: studioSessionId,
+        message,
+      });
       if (!sawTerminalEvent) {
         appendEvent(rec, {
           type: "orchestration_done",
@@ -273,6 +313,19 @@ export function startDetachedOrchestration(
       }
     } finally {
       finalizeRecord(rec, terminalStatus);
+      try {
+        finishOrchestrationRunHistory(db, runId, terminalStatus, errorSummary);
+      } catch {
+        // yoksay
+      }
+      logStructured({
+        level: terminalStatus === "failed" ? "error" : "info",
+        event: "orchestration_run_finished",
+        runId,
+        sessionId: studioSessionId,
+        durationMs: Date.now() - rec.startedAt,
+        meta: { status: terminalStatus },
+      });
     }
   })();
 
@@ -312,6 +365,16 @@ export function startDetachedOrchestrationResume(
   runsById.set(runId, rec);
   if (persisted.studioSessionId) {
     latestRunIdBySession.set(persisted.studioSessionId, runId);
+  }
+  try {
+    upsertOrchestrationRunHistory(db, {
+      runId,
+      sessionId: persisted.studioSessionId,
+      task: persisted.plan.task,
+      status: "running",
+    });
+  } catch {
+    // yoksay
   }
 
   appendEvent(rec, { type: "run_started", runId });
@@ -367,6 +430,13 @@ export function startDetachedOrchestrationResume(
     } catch (error) {
       terminalStatus = controller.signal.aborted ? "stopped" : "failed";
       const message = error instanceof Error ? error.message : "Orkestrasyon devam ettirilirken hata verdi.";
+      logStructured({
+        level: "error",
+        event: "orchestration_resume_failed",
+        runId,
+        sessionId: persisted.studioSessionId,
+        message,
+      });
       if (!sawTerminalEvent) {
         appendEvent(rec, {
           type: "orchestration_done",
@@ -377,6 +447,11 @@ export function startDetachedOrchestrationResume(
       }
     } finally {
       finalizeRecord(rec, terminalStatus);
+      try {
+        finishOrchestrationRunHistory(db, runId, terminalStatus);
+      } catch {
+        // yoksay
+      }
     }
   })();
 
@@ -395,6 +470,17 @@ export function cancelDetachedRun(runId: string): boolean {
 
 export function getDetachedRunRecord(runId: string): DetachedRunRecord | null {
   return runsById.get(runId) ?? null;
+}
+
+export function listActiveDetachedRuns(): DetachedRunSummary[] {
+  pruneExpiredRuns();
+  const active: DetachedRunSummary[] = [];
+  for (const rec of runsById.values()) {
+    if (rec.status === "running") {
+      active.push(toRunSummary(rec));
+    }
+  }
+  return active;
 }
 
 export function getLatestSessionRunRecord(studioSessionId: string): DetachedRunRecord | null {

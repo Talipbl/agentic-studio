@@ -27,6 +27,7 @@ import {
   type WorkflowView,
 } from "../workflows.ts";
 import { getSqliteCheckpointer, type CheckpointSummary } from "./checkpointer.ts";
+import { recordSpan } from "../telemetry.ts";
 
 const SequentialStateAnnotation = Annotation.Root({
   runId: Annotation<string>(),
@@ -202,6 +203,7 @@ export async function runSequentialWorkflowGraph(
       });
 
       let partialOutput = "";
+      const stepStartedAt = Date.now();
       try {
         const output = await executeStepTarget(
           db,
@@ -222,6 +224,19 @@ export async function runSequentialWorkflowGraph(
         }
 
         markStepFinished(db, stepId, "completed", output);
+        try {
+          recordSpan(db, {
+            runId,
+            kind: "step",
+            name: step.name,
+            status: "ok",
+            provider: step.providerId ?? step.targetType,
+            model: step.model ?? step.cliToolId ?? step.agentId,
+            latencyMs: Date.now() - stepStartedAt,
+          });
+        } catch {
+          // yoksay
+        }
         emitCustomEvent(config, { type: "step_done", runId, stepIndex: i, output });
 
         return {
@@ -236,6 +251,20 @@ export async function runSequentialWorkflowGraph(
         const message =
           error instanceof Error ? error.message : "Adım çalıştırılırken hata oluştu.";
         markStepFinished(db, stepId, "failed", partialOutput, message);
+        try {
+          recordSpan(db, {
+            runId,
+            kind: "step",
+            name: step.name,
+            status: "error",
+            provider: step.providerId ?? step.targetType,
+            model: step.model ?? step.cliToolId ?? step.agentId,
+            latencyMs: Date.now() - stepStartedAt,
+            error: message,
+          });
+        } catch {
+          // yoksay
+        }
         markRunFinished(db, runId, "failed", partialOutput, message);
         emitCustomEvent(config, { type: "step_error", runId, stepIndex: i, message });
         emitCustomEvent(config, {
