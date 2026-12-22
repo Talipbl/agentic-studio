@@ -143,7 +143,9 @@ import {
   buildStudioTaskMarkdown,
   buildWorkflowMarkdown,
   buildWorkflowRunMarkdown,
+  suggestMarkdownFilename,
   writeMarkdownFile,
+  writeMarkdownToPath,
   writeVersionedMarkdownFile,
 } from "./export.ts";
 import {
@@ -463,7 +465,7 @@ app.get("/health", async (c) => {
   const rag = await getRagSidecarHealth();
   return c.json({
     status: "hazir",
-    service: "multi-agent-rag",
+    service: "agentic-studio",
     database: true,
     dbPath,
     tables: listTables(db),
@@ -1452,6 +1454,8 @@ app.post("/export/studio-task", async (c) => {
     .json<{
       title?: unknown;
       workspaceDir?: unknown;
+      targetPath?: unknown;
+      skipWrite?: unknown;
       messages?: Array<{ sender: string; time?: string; text: string }>;
       nodes?: Array<{ name: string; role?: string; status?: string; output?: string }>;
     }>()
@@ -1461,9 +1465,24 @@ app.post("/export/studio-task", async (c) => {
     typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
       ? body.workspaceDir.trim()
       : resolveSafeFallbackWorkspaceDir();
+  const targetPath =
+    typeof body?.targetPath === "string" && body.targetPath.trim() ? body.targetPath.trim() : "";
+  const skipWrite = body?.skipWrite === true;
   const messages = Array.isArray(body?.messages) ? body.messages : [];
   const nodes = Array.isArray(body?.nodes) ? body.nodes : [];
   const markdown = buildStudioTaskMarkdown({ title, messages, nodes });
+  if (targetPath) {
+    const written = await writeMarkdownToPath(targetPath, markdown);
+    return c.json(written);
+  }
+  if (skipWrite) {
+    return c.json({
+      path: "",
+      filename: suggestMarkdownFilename("gorev", title),
+      bytes: Buffer.byteLength(markdown, "utf8"),
+      markdown,
+    });
+  }
   const written = await writeMarkdownFile(workspaceDir, "gorev", title, markdown);
   return c.json(written);
 });
@@ -1473,7 +1492,7 @@ app.post("/export/studio-task", async (c) => {
 app.get("/app/version", async (c) => {
   const ragHealth = await getRagSidecarHealth();
   return c.json({
-    version: "0.1.0",
+    version: "1.0.0",
     nodeVersion: process.version,
     platform: process.platform,
     updateChannel: "stable",

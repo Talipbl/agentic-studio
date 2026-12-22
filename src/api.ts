@@ -163,6 +163,7 @@ export type Project = {
   id: string;
   name: string;
   color: string;
+  icon?: string;
   workspaceDir: string | null;
   description: string;
   decisionCount: number;
@@ -1267,6 +1268,7 @@ export function fetchProjects(): Promise<{ projects: Project[] }> {
 export function createProject(input: {
   name: string;
   color?: string;
+  icon?: string;
   workspaceDir?: string | null;
   description?: string;
 }): Promise<{ project: Project }> {
@@ -1287,6 +1289,7 @@ export function updateProject(
   input: {
     name?: string;
     color?: string;
+    icon?: string;
     workspaceDir?: string | null;
     description?: string;
   },
@@ -1778,6 +1781,8 @@ export function exportWorkflowRunMarkdown(
 export function exportStudioTaskMarkdown(input: {
   title: string;
   workspaceDir?: string;
+  targetPath?: string;
+  skipWrite?: boolean;
   messages: Array<{ sender: string; time?: string; text: string }>;
   nodes?: Array<{ name: string; role?: string; status?: string; output?: string }>;
 }): Promise<ExportMarkdownResponse> {

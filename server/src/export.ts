@@ -1,5 +1,5 @@
 import { mkdir, readdir, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { AppDatabase } from "./db.ts";
 import { listMessages } from "./chat.ts";
 import { getWorkflow } from "./workflows.ts";
@@ -17,6 +17,26 @@ function slugify(value: string): string {
 
 function timestampSlug(): string {
   return new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+}
+
+export function suggestMarkdownFilename(prefix: string, title: string): string {
+  return `${prefix}-${slugify(title)}-${timestampSlug()}.md`;
+}
+
+export async function writeMarkdownToPath(
+  targetPath: string,
+  markdown: string,
+): Promise<{ path: string; filename: string; bytes: number; markdown: string }> {
+  const normalized = resolve(targetPath);
+  const finalPath = normalized.toLowerCase().endsWith(".md") ? normalized : `${normalized}.md`;
+  await mkdir(dirname(finalPath), { recursive: true });
+  await writeFile(finalPath, markdown, "utf8");
+  return {
+    path: finalPath,
+    filename: basename(finalPath),
+    bytes: Buffer.byteLength(markdown, "utf8"),
+    markdown,
+  };
 }
 
 export async function writeMarkdownFile(

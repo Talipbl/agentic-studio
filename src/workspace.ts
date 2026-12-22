@@ -19,3 +19,19 @@ export async function pickWorkspaceDir(current?: string): Promise<string | null>
   const result = await pickWorkspaceFolder(current);
   return result.path;
 }
+
+export async function pickSaveMarkdownPath(
+  defaultFilename: string,
+  workspaceDir?: string,
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { save } = await import("@tauri-apps/plugin-dialog");
+  const cleanDir = workspaceDir?.trim().replace(/[\\/]+$/, "");
+  const defaultPath = cleanDir ? `${cleanDir}\\${defaultFilename}` : defaultFilename;
+  const selected = await save({
+    title: "Markdown (.md) olarak kaydet",
+    defaultPath,
+    filters: [{ name: "Markdown", extensions: ["md"] }],
+  });
+  return typeof selected === "string" && selected.trim() ? selected : null;
+}
