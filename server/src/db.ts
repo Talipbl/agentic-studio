@@ -538,6 +538,25 @@ CREATE TABLE IF NOT EXISTS role_inbox_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_role_inbox_agent ON role_inbox_items(agent_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS pending_questions (
+  id TEXT PRIMARY KEY,
+  chat_id TEXT,
+  run_id TEXT,
+  agent_id TEXT,
+  agent_name TEXT NOT NULL DEFAULT '',
+  question TEXT NOT NULL,
+  options_json TEXT NOT NULL DEFAULT '[]',
+  allow_free_text INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'pending',
+  answer_option_id TEXT,
+  answer_text TEXT,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  resolved_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_questions_status ON pending_questions(status, chat_id, created_at);
 `;
 
 export function resolveDatabasePath(): string {
@@ -636,7 +655,7 @@ export function openDatabase(dbPath = resolveDatabasePath()): AppDatabase {
   db.prepare(
     `INSERT INTO settings (key, value) VALUES (?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
-  ).run("schema_version", "15");
+  ).run("schema_version", "16");
   return db;
 }
 

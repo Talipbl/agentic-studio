@@ -108,7 +108,9 @@ export type ToolName =
   | "read_calendar"
   | "recall_memory"
   | "open_new_chat"
-  | "update_agent_instructions";
+  | "update_agent_instructions"
+  | "read_image"
+  | "ask_user";
 
 export type ToolInfo = {
   name: ToolName;
@@ -196,6 +198,7 @@ export type StreamEvent =
   | { type: "tool_call"; id: string; name: ToolName; args: Record<string, unknown> }
   | { type: "tool_result"; id: string; name: ToolName; ok: boolean; output: string }
   | ({ type: "approval_required" } & ApprovalRequest)
+  | ({ type: "question_required" } & PendingQuestion)
   | { type: "done"; message: Message }
   | { type: "error"; message: string };
 
@@ -380,6 +383,49 @@ export function respondToApproval(approvalId: string, approved: boolean): Promis
     method: "POST",
     body: JSON.stringify({ approved }),
   });
+}
+
+export type QuestionOption = { id: string; label: string; description?: string };
+
+export type PendingQuestion = {
+  questionId: string;
+  agentName: string;
+  question: string;
+  options: QuestionOption[];
+  allowFreeText: boolean;
+  expiresAt: string;
+};
+
+export function fetchPendingQuestions(chatId?: string): Promise<{ questions: PendingQuestionRecord[] }> {
+  const query = chatId ? `?chatId=${encodeURIComponent(chatId)}` : "";
+  return request(`/questions/pending${query}`);
+}
+
+export type PendingQuestionRecord = {
+  id: string;
+  chatId: string | null;
+  agentId: string | null;
+  agentName: string;
+  question: string;
+  options: QuestionOption[];
+  allowFreeText: boolean;
+  status: "pending" | "answered" | "cancelled" | "expired";
+  createdAt: string;
+  expiresAt: string;
+};
+
+export function answerQuestion(
+  questionId: string,
+  input: { optionId?: string; text?: string },
+): Promise<{ ok: boolean }> {
+  return request(`/questions/${questionId}/answer`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function cancelQuestion(questionId: string): Promise<{ ok: boolean }> {
+  return request(`/questions/${questionId}/cancel`, { method: "POST" });
 }
 
 export function fetchTools(): Promise<{ tools: ToolInfo[]; defaultWorkspaceDir: string }> {

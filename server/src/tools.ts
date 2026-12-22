@@ -298,6 +298,38 @@ const TOOL_DEFINITIONS: Record<ToolName, ToolDefinition> = {
       },
     },
   },
+  ask_user: {
+    type: "function",
+    function: {
+      name: "ask_user",
+      description:
+        "Kullanıcıya seçenekli bir soru sorar ve yanıtını bekler. Yalnızca gerçekten belirsiz ve kritik bir karar varsa kullan; makul bir varsayımla ilerleyebiliyorsan sorma. Seçenekler somut ve kısa olsun (en fazla 5).",
+      parameters: {
+        type: "object",
+        properties: {
+          question: { type: "string", description: "Kullanıcıya sorulacak kısa, net soru (Türkçe)." },
+          options: {
+            type: "array",
+            description: "Seçenekler (en fazla 5). Boş bırakılabilir; o zaman serbest metin yanıtı beklenir.",
+            items: {
+              type: "object",
+              properties: {
+                id: { type: "string", description: "Kısa kimlik (örn. fast, parallel)." },
+                label: { type: "string", description: "Kullanıcıya gösterilen seçenek metni." },
+                description: { type: "string", description: "Seçeneğin kısa açıklaması (isteğe bağlı)." },
+              },
+              required: ["label"],
+            },
+          },
+          allowFreeText: {
+            type: "boolean",
+            description: "Kullanıcı seçeneklerin dışında serbest metin yazabilsin mi (varsayılan true).",
+          },
+        },
+        required: ["question"],
+      },
+    },
+  },
 };
 
 export function getToolDefinitions(tools: ToolName[]): ToolDefinition[] {
@@ -673,6 +705,13 @@ export async function executeTool(
         return await runReadFile(args, workspaceDir);
       case "read_image":
         return await runReadImage(args, workspaceDir);
+      case "ask_user":
+        // Soru akışı sohbet döngüsünde (index.ts) yönetilir; buraya düşmesi, etkileşimli bir oturum olmadığı anlamına gelir.
+        return {
+          ok: false,
+          output:
+            "ask_user yalnızca etkileşimli bir sohbet oturumunda kullanılabilir. Bu akışta kullanıcıya sorulamaz; en makul varsayılan yaklaşımla devam et ve varsayımını çıktıda belirt.",
+        };
       case "write_file": {
         const started = Date.now();
         const mode = db ? getSandboxMode(db) : "workspace";

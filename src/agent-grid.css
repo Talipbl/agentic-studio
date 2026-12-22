@@ -4599,3 +4599,66 @@
     display: none;
   }
 }
+
+/* ask_user: kullanıcıya seçenekli soru kartı (Asistan sohbeti) */
+.ast-question-card {
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(74, 144, 226, 0.45);
+  border-left: 3px solid var(--accent, #4a90e2);
+  background: rgba(74, 144, 226, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.ast-question-head {
+  font-size: 13px;
+}
+
+.ast-question-text {
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.ast-question-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ast-question-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+  min-width: 140px;
+  max-width: 260px;
+}
+
+.ast-question-option-label {
+  font-weight: 600;
+}
+
+.ast-question-option-desc {
+  font-size: 12px;
+  opacity: 0.75;
+}
+
+.ast-question-free {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.ast-question-free input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: inherit;
+  font: inherit;
+}

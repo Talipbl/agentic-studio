@@ -19,6 +19,7 @@ export const TOOL_NAMES = [
   "recall_memory",
   "open_new_chat",
   "update_agent_instructions",
+  "ask_user",
 ] as const;
 export type ToolName = (typeof TOOL_NAMES)[number];
 
@@ -119,6 +120,13 @@ export const AVAILABLE_TOOLS: ToolInfo[] = [
     label: "Ajan talimatı düzenle",
     description: "Diğer ajanların sistem talimatlarını günceller (onay gerektirir).",
     requiresApproval: true,
+  },
+  {
+    name: "ask_user",
+    label: "Kullanıcıya sor",
+    description:
+      "Görev sırasında kullanıcıya seçenekli bir soru sorar ve yanıtını bekler. Yalnızca belirsizlik kritikse kullanılmalıdır.",
+    requiresApproval: false,
   },
 ];
 
@@ -440,6 +448,23 @@ export function seedDefaultAgents(db: AppDatabase): void {
     }
     db.prepare(
       `INSERT INTO settings (key, value) VALUES ('manager_tools_upgraded_v1', '1')
+       ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now')`,
+    ).run();
+  }
+
+  // Mevcut yerleşik ajanlara kullanıcıya soru sorma aracını bir kez ekle (kullanıcı kaldırdıysa tekrar eklenmez).
+  const askUserUpgraded = db
+    .prepare("SELECT value FROM settings WHERE key = 'ask_user_tools_upgraded_v1'")
+    .get() as { value: string } | undefined;
+  if (askUserUpgraded?.value !== "1") {
+    for (const agent of DEFAULT_AGENTS) {
+      const existing = getAgent(db, agent.id);
+      if (!existing || existing.tools.includes("ask_user")) continue;
+      const mergedTools = Array.from(new Set<ToolName>([...existing.tools, "ask_user"]));
+      db.prepare(`UPDATE agents SET tools_json = ? WHERE id = ?`).run(JSON.stringify(mergedTools), agent.id);
+    }
+    db.prepare(
+      `INSERT INTO settings (key, value) VALUES ('ask_user_tools_upgraded_v1', '1')
        ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now')`,
     ).run();
   }

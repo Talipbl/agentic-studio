@@ -89,6 +89,13 @@ import {
   resolveApproval,
 } from "./approvals.ts";
 import {
+  answerQuestion,
+  askUser,
+  cancelQuestion,
+  initQuestionsStore,
+  listPendingQuestions,
+} from "./questions.ts";
+import {
   buildAssistantContextBlock,
   checkDueRecurringTasks,
   createCalendarSource,
@@ -313,6 +320,8 @@ if (!otelDisabled && !customOtlpEndpoint) {
 }
 
 const restoredApprovals = initApprovalsStore(db);
+// Yeniden başlatmadan önce açık kalan sorular artık yanıtlanamaz; expired olarak kapatılır.
+initQuestionsStore(db);
 const recoveredRunIds = recoverStaleRunningOrchestrationRuns(db);
 if (restoredApprovals.length > 0 || recoveredRunIds.length > 0) {
   logStructured({
@@ -764,6 +773,31 @@ app.post("/workspace/pick", async (c) => {
       error instanceof Error ? error.message : "Klasör seçici açılamadı.",
     );
   }
+});
+
+app.get("/questions/pending", (c) => {
+  const chatId = c.req.query("chatId")?.trim() || undefined;
+  return c.json({ questions: listPendingQuestions(db, { chatId }) });
+});
+
+app.post("/questions/:id/answer", async (c) => {
+  const body = await c.req.json<{ optionId?: unknown; text?: unknown }>().catch(() => null);
+  if (!body) {
+    throw new HttpError(400, "Geçersiz istek gövdesi.");
+  }
+  const result = answerQuestion(db, c.req.param("id"), body);
+  if (!result.ok) {
+    throw new HttpError(result.status, result.error);
+  }
+  return c.json({ ok: true });
+});
+
+app.post("/questions/:id/cancel", (c) => {
+  const result = cancelQuestion(db, c.req.param("id"));
+  if (!result.ok) {
+    throw new HttpError(result.status, result.error ?? "Soru iptal edilemedi.");
+  }
+  return c.json({ ok: true });
 });
 
 app.get("/approvals/pending", (c) => {
@@ -2768,6 +2802,32 @@ app.post("/chats/:id/messages", async (c) => {
           if (!allowedTools.has(tc.name as ToolName)) {
             await send({ type: "tool_call", id: tc.id, name: tc.name, args: tc.args });
             result = { ok: false, output: `Bu ajanın "${tc.name}" aracını kullanma izni yok.` };
+          } else if (tc.name === "ask_user") {
+            // Kullanıcıya soru: yalnızca bu dal bekler; diğer oturumlar etkilenmez.
+            await send({ type: "tool_call", id: tc.id, name: tc.name, args: tc.args });
+            const outcome = await askUser({
+              db,
+              chatId,
+              agentId: agent?.id ?? null,
+              agentName: agent?.name ?? "Asistan",
+              args: tc.args,
+              signal: c.req.raw.signal,
+              onQuestion: (view) => {
+                void send({
+                  type: "question_required",
+                  questionId: view.id,
+                  agentName: view.agentName,
+                  question: view.question,
+                  options: view.options,
+                  allowFreeText: view.allowFreeText,
+                  expiresAt: view.expiresAt,
+                });
+              },
+            });
+            if (c.req.raw.signal.aborted) {
+              return;
+            }
+            result = { ok: outcome.ok, output: outcome.output };
           } else {
             const toolName = tc.name as ToolName;
             const preHook = await runPreToolHooks(toolName, tc.args, hookCtx);

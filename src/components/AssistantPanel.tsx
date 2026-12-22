@@ -26,6 +26,8 @@ import {
   uploadAttachment,
   ATTACHMENT_ACCEPT,
   MAX_ATTACHMENT_BYTES,
+  answerQuestion,
+  cancelQuestion,
   type ApprovalRequest,
   type AssistantNote,
   type AssistantRecurringTask,
@@ -34,6 +36,7 @@ import {
   type CalendarSource,
   type CalendarSourceKind,
   type ModelChoice,
+  type PendingQuestion,
   type RecurringSchedule,
   type TodoPriority,
 } from "../api";
@@ -163,6 +166,8 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
   const [chatInput, setChatInput] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
   const [pendingApproval, setPendingApproval] = useState<ApprovalRequest | null>(null);
+  const [pendingQuestion, setPendingQuestion] = useState<PendingQuestion | null>(null);
+  const [questionText, setQuestionText] = useState("");
   const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
   const [chatDragOver, setChatDragOver] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
@@ -547,6 +552,9 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
             );
           } else if (event.type === "approval_required") {
             setPendingApproval(event);
+          } else if (event.type === "question_required") {
+            setQuestionText("");
+            setPendingQuestion(event);
           } else if (event.type === "done" && event.message?.content) {
             setBubbles((prev) =>
               prev.map((b) =>
@@ -570,6 +578,7 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
     } finally {
       setChatBusy(false);
       setPendingApproval(null);
+      setPendingQuestion(null);
       abortRef.current = null;
     }
   }
@@ -579,6 +588,28 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
     const id = pendingApproval.approvalId;
     setPendingApproval(null);
     await respondToApproval(id, approved).catch(() => undefined);
+  }
+
+  async function handleQuestionAnswer(optionId?: string) {
+    if (!pendingQuestion) return;
+    const text = questionText.trim();
+    if (!optionId && !text) return;
+    const id = pendingQuestion.questionId;
+    setPendingQuestion(null);
+    setQuestionText("");
+    try {
+      await answerQuestion(id, optionId ? { optionId } : { text });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Yanıt gönderilemedi.");
+    }
+  }
+
+  async function handleQuestionCancel() {
+    if (!pendingQuestion) return;
+    const id = pendingQuestion.questionId;
+    setPendingQuestion(null);
+    setQuestionText("");
+    await cancelQuestion(id).catch(() => undefined);
   }
 
   const openTodoCount = todos.filter((t) => t.status === "open").length;
@@ -742,6 +773,70 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
             )}
             <div ref={chatEndRef} />
           </div>
+
+          {pendingQuestion && (
+            <div className="ast-question-card" role="group" aria-label="Asistanın sorusu">
+              <div className="ast-question-head">
+                <strong>{pendingQuestion.agentName} soruyor:</strong>
+              </div>
+              <div className="ast-question-text">{pendingQuestion.question}</div>
+              {pendingQuestion.options.length > 0 && (
+                <div className="ast-question-options">
+                  {pendingQuestion.options.map((option) => (
+                    <button
+                      key={option.id}
+                      type="button"
+                      className="studio-btn ast-question-option"
+                      title={option.description ?? option.label}
+                      onClick={() => void handleQuestionAnswer(option.id)}
+                    >
+                      <span className="ast-question-option-label">{option.label}</span>
+                      {option.description && (
+                        <span className="ast-question-option-desc">{option.description}</span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {pendingQuestion.allowFreeText && (
+                <div className="ast-question-free">
+                  <input
+                    type="text"
+                    value={questionText}
+                    placeholder={
+                      pendingQuestion.options.length > 0
+                        ? "Ya da kendi yanıtınızı yazın…"
+                        : "Yanıtınızı yazın…"
+                    }
+                    onChange={(e) => setQuestionText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        void handleQuestionAnswer();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="studio-btn primary notif-action-btn"
+                    disabled={!questionText.trim()}
+                    onClick={() => void handleQuestionAnswer()}
+                  >
+                    Gönder
+                  </button>
+                </div>
+              )}
+              <div className="notif-approval-actions">
+                <button
+                  type="button"
+                  className="studio-btn danger-btn notif-action-btn"
+                  onClick={() => void handleQuestionCancel()}
+                >
+                  İptal et
+                </button>
+              </div>
+            </div>
+          )}
 
           {pendingApproval && (
             <div className="notif-approval-card">
