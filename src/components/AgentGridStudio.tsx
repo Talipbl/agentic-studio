@@ -385,6 +385,7 @@ export function AgentGridStudio({
   const [searchQuery, setSearchQuery] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteSearch, setPaletteSearch] = useState("");
 
   // Resizable left sidebar, bottom drawer & right chat panel state
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
@@ -807,6 +808,10 @@ export function AgentGridStudio({
           setProjectMenu(null);
           return;
         }
+        if (paletteOpen) {
+          setPaletteOpen(false);
+          return;
+        }
       }
 
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
@@ -831,7 +836,7 @@ export function AgentGridStudio({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [dialog, shortcutsOpen, decisionsModal, linkingFromNodeId, sessionMenu, nodeMenu]);
+  }, [dialog, shortcutsOpen, decisionsModal, linkingFromNodeId, sessionMenu, nodeMenu, paletteOpen]);
 
   const updateTask = useCallback((taskId: string, updater: (t: StudioTask) => StudioTask) => {
     setTasks((prev) => prev.map((t) => (t.id === taskId ? updater(t) : t)));
@@ -3487,6 +3492,12 @@ export function AgentGridStudio({
       }),
     }));
     setCanvasZoom(1);
+    window.requestAnimationFrame(() => {
+      if (canvasScrollRef.current) {
+        canvasScrollRef.current.scrollLeft = Math.max(0, CANVAS_PAD_LEFT - 32);
+        canvasScrollRef.current.scrollTop = 0;
+      }
+    });
     pushToast("info", "Tuval düğümleri otomatik hizalandı.");
   }
 
@@ -3512,7 +3523,7 @@ export function AgentGridStudio({
       const dx = (ev.clientX - startX) / zoom;
       const dy = (ev.clientY - startY) / zoom;
       if (Math.abs(dx) > 4 || Math.abs(dy) > 4) moved = true;
-      const nx = Math.max(12, Math.round((origX + dx) / 10) * 10);
+      const nx = Math.max(-CANVAS_PAD_LEFT + 40, Math.round((origX + dx) / 10) * 10);
       const ny = Math.max(12, Math.round((origY + dy) / 10) * 10);
       updateTask(taskId, (t) => ({
         ...t,
@@ -3595,15 +3606,27 @@ export function AgentGridStudio({
       ),
   );
 
+  const CANVAS_PAD_LEFT = 600;
+  const CANVAS_PAD_RIGHT = 720;
+
   const canvasDimensions = useMemo(() => {
     const nodes = activeTask?.nodes ?? [];
+    const minX = nodes.reduce((acc, n) => Math.min(acc, n.x), 0);
     const maxX = nodes.reduce((acc, n) => Math.max(acc, n.x + NODE_W), 1100);
     const maxY = nodes.reduce((acc, n) => Math.max(acc, n.y + NODE_H), 600);
+    const offsetX = Math.max(CANVAS_PAD_LEFT, Math.ceil(Math.max(0, -minX) + CANVAS_PAD_LEFT));
     return {
-      width: Math.max(1600, maxX + 420),
-      height: Math.max(920, maxY + 320),
+      offsetX,
+      width: Math.max(2400, offsetX + maxX + CANVAS_PAD_RIGHT),
+      height: Math.max(960, maxY + 360),
     };
   }, [activeTask?.nodes]);
+
+  useEffect(() => {
+    const scroller = canvasScrollRef.current;
+    if (!scroller) return;
+    scroller.scrollLeft = Math.max(0, Math.round(canvasDimensions.offsetX * canvasZoom - 32));
+  }, [activeTaskId]);
 
   return (
     <div
@@ -4121,50 +4144,179 @@ export function AgentGridStudio({
                   </button>
                 </div>
               )}
-              {paletteOpen && (
-                <div className="node-palette">
-                  <div className="palette-head">
-                    <span>Ajan Paleti ({agents.length})</span>
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      onClick={() => setPaletteOpen(false)}
-                    >
-                      ×
-                    </button>
-                  </div>
-                  {agents.map((ag, idx) => (
+              {paletteOpen && (() => {
+                const q = paletteSearch.trim().toLowerCase();
+                const indexed = agents.map((ag, idx) => ({ ag, idx }));
+                const filtered = q
+                  ? indexed.filter(
+                      ({ ag }) =>
+                        ag.name.toLowerCase().includes(q) ||
+                        ag.role.toLowerCase().includes(q) ||
+                        (ag.model ?? "auto").toLowerCase().includes(q),
+                    )
+                  : indexed;
+                const customAgents = filtered.filter(({ ag }) => !ag.id.startsWith("builtin-"));
+                const builtinAgents = filtered.filter(({ ag }) => ag.id.startsWith("builtin-"));
+                const hasBothGroups = customAgents.length > 0 && builtinAgents.length > 0;
+                const activeCountByAgentId = new Map<string, number>();
+                for (const node of activeTask?.nodes ?? []) {
+                  if (node.agentId) {
+                    activeCountByAgentId.set(
+                      node.agentId,
+                      (activeCountByAgentId.get(node.agentId) ?? 0) + 1,
+                    );
+                  }
+                }
+
+                const getInitials = (name: string) => {
+                  const parts = name.trim().split(/\s+/).filter(Boolean);
+                  if (parts.length >= 2) {
+                    return (parts[0][0] + parts[1][0]).toLocaleUpperCase("tr-TR");
+                  }
+                  return name.trim().slice(0, 2).toLocaleUpperCase("tr-TR") || "AJ";
+                };
+
+                const renderAgentCard = ({ ag, idx }: { ag: Agent; idx: number }) => {
+                  const color = colorForAgent(ag.id, idx);
+                  const activeCount = activeCountByAgentId.get(ag.id) ?? 0;
+                  const modelLabel = ag.model
+                    ? ag.model.length > 18
+                      ? `${ag.model.slice(0, 17)}…`
+                      : ag.model
+                    : "Auto";
+                  return (
                     <button
                       key={ag.id}
                       type="button"
-                      className="palette-btn"
+                      className="palette-card"
+                      style={{ "--agent-accent": color } as React.CSSProperties}
                       onClick={() => addAgentFromPalette(ag, idx)}
+                      title={`${ag.name} — ${ag.role} (Tuvale eklemek için tıkla)`}
                     >
-                      <span className="node-color-dot" style={{ background: colorForAgent(ag.id, idx) }} />
-                      <div style={{ minWidth: 0, textAlign: "left" }}>
-                        <div style={{ fontSize: 12, fontWeight: 600 }}>{ag.name}</div>
-                        <div style={{ fontSize: 11, color: "#8b9bb4" }}>
-                          {ag.role} · {ag.model ?? "Auto"}
+                      <span
+                        className="palette-avatar"
+                        style={{
+                          color,
+                          backgroundColor: `${color}1f`,
+                          borderColor: `${color}45`,
+                        }}
+                      >
+                        {getInitials(ag.name)}
+                      </span>
+                      <div className="palette-card-body">
+                        <div className="palette-card-top">
+                          <span className="palette-card-name">{ag.name}</span>
+                          {activeCount > 0 && (
+                            <span
+                              className="palette-count-pill"
+                              title={`Tuvalde ${activeCount} adet`}
+                            >
+                              ×{activeCount}
+                            </span>
+                          )}
+                        </div>
+                        <div className="palette-card-role">{ag.role}</div>
+                        <div className="palette-card-meta">
+                          <span className="palette-meta-chip">{modelLabel}</span>
+                          {ag.tools.length > 0 && (
+                            <span className="palette-meta-chip muted">
+                              {ag.tools.length} araç
+                            </span>
+                          )}
                         </div>
                       </div>
+                      <span className="palette-add-badge" aria-hidden="true">
+                        +
+                      </span>
                     </button>
-                  ))}
-                  <button
-                    type="button"
-                    className="studio-btn"
-                    style={{ marginTop: 6, width: "100%", fontSize: 11 }}
-                    onClick={() => {
-                      setPaletteOpen(false);
-                      onChangeSecondaryView("agents");
-                    }}
-                  >
-                    ⚙ Ajanları ve Kuralları Yönet
-                  </button>
-                  <div className="palette-tip">
-                    Sağ tıkla: tekil çalıştır, bağla, düzeltme turu veya sil.
-                  </div>
-                </div>
-              )}
+                  );
+                };
+
+                return (
+                  <aside className="node-palette" aria-label="Ajan Paleti">
+                    <div className="palette-head">
+                      <div className="palette-head-title-wrap">
+                        <div className="palette-head-row">
+                          <span className="palette-title">Ajan Paleti</span>
+                          <span className="palette-total-badge">{agents.length}</span>
+                        </div>
+                        <span className="palette-subtitle">
+                          Tuvale eklemek için ajana tıklayın
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="icon-btn palette-close-btn"
+                        title="Kapat (Esc)"
+                        onClick={() => setPaletteOpen(false)}
+                      >
+                        ×
+                      </button>
+                    </div>
+
+                    <div className="palette-search-wrap">
+                      <span className="palette-search-icon" aria-hidden="true">
+                        ⌕
+                      </span>
+                      <input
+                        type="text"
+                        className="palette-search-input"
+                        placeholder="Ajan, rol veya model ara..."
+                        value={paletteSearch}
+                        onChange={(e) => setPaletteSearch(e.target.value)}
+                      />
+                      {paletteSearch && (
+                        <button
+                          type="button"
+                          className="palette-search-clear"
+                          title="Temizle"
+                          onClick={() => setPaletteSearch("")}
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="palette-list">
+                      {filtered.length === 0 ? (
+                        <div className="palette-empty">
+                          <span>&ldquo;{paletteSearch}&rdquo; ile eşleşen ajan yok.</span>
+                        </div>
+                      ) : hasBothGroups ? (
+                        <>
+                          <div className="palette-group-label">
+                            Özel Ajanlar ({customAgents.length})
+                          </div>
+                          {customAgents.map(renderAgentCard)}
+                          <div className="palette-group-label">
+                            Yerleşik Ajanlar ({builtinAgents.length})
+                          </div>
+                          {builtinAgents.map(renderAgentCard)}
+                        </>
+                      ) : (
+                        filtered.map(renderAgentCard)
+                      )}
+                    </div>
+
+                    <div className="palette-foot">
+                      <button
+                        type="button"
+                        className="palette-manage-btn"
+                        onClick={() => {
+                          setPaletteOpen(false);
+                          onChangeSecondaryView("agents");
+                        }}
+                      >
+                        <span>⚙ Ajanları ve Kuralları Yönet</span>
+                        <span className="palette-manage-arrow">→</span>
+                      </button>
+                      <div className="palette-tip">
+                        Sağ tıkla: çalıştır · bağla · düzeltme turu · sil
+                      </div>
+                    </div>
+                  </aside>
+                );
+              })()}
 
               <div
                 ref={canvasScrollRef}
@@ -4173,23 +4325,30 @@ export function AgentGridStudio({
                 onPointerDown={handleCanvasPointerDown}
               >
                 <div
-                  className="grid-canvas-inner"
+                  className="grid-canvas-sizer"
                   style={{
-                    width: canvasDimensions.width,
-                    height: canvasDimensions.height,
-                    transform: `scale(${canvasZoom})`,
-                    transformOrigin: "0 0",
+                    width: Math.round(canvasDimensions.width * canvasZoom),
+                    height: Math.round(canvasDimensions.height * canvasZoom),
                   }}
                 >
-                  <svg className="edges-svg">
-                    {(activeTask?.edges ?? []).map((edge, idx) => {
-                      const src = activeTask?.nodes.find((n) => n.id === edge.from);
-                      const dst = activeTask?.nodes.find((n) => n.id === edge.to);
-                      if (!src || !dst) return null;
-                      const x1 = src.x + NODE_W;
-                      const y1 = src.y + NODE_H / 2;
-                      const x2 = dst.x;
-                      const y2 = dst.y + NODE_H / 2;
+                  <div
+                    className="grid-canvas-inner"
+                    style={{
+                      width: canvasDimensions.width,
+                      height: canvasDimensions.height,
+                      transform: `scale(${canvasZoom})`,
+                      transformOrigin: "0 0",
+                    }}
+                  >
+                    <svg className="edges-svg">
+                      {(activeTask?.edges ?? []).map((edge, idx) => {
+                        const src = activeTask?.nodes.find((n) => n.id === edge.from);
+                        const dst = activeTask?.nodes.find((n) => n.id === edge.to);
+                        if (!src || !dst) return null;
+                        const x1 = src.x + canvasDimensions.offsetX + NODE_W;
+                        const y1 = src.y + NODE_H / 2;
+                        const x2 = dst.x + canvasDimensions.offsetX;
+                        const y2 = dst.y + NODE_H / 2;
                       const cp = Math.max(45, Math.abs(x2 - x1) * 0.45);
                       const d = `M ${x1} ${y1} C ${x1 + cp} ${y1}, ${x2 - cp} ${y2}, ${x2} ${y2}`;
                       const flowing = src.status === "running" || dst.status === "running";
@@ -4235,7 +4394,7 @@ export function AgentGridStudio({
                                 ? "stopped"
                                 : ""
                         }`}
-                        style={{ left: node.x, top: node.y }}
+                        style={{ left: node.x + canvasDimensions.offsetX, top: node.y }}
                         onPointerDown={(e) => startNodeDrag(e, node.id)}
                         onContextMenu={(e) => {
                           e.preventDefault();
@@ -4315,6 +4474,7 @@ export function AgentGridStudio({
                       </div>
                     );
                   })}
+                  </div>
                 </div>
 
                 <div className="canvas-hint-pill">
