@@ -50,12 +50,13 @@ export function describeApproval(toolName: ToolName, args: Record<string, unknow
 }
 
 export function requestApproval(input: {
+  id?: string;
   chatId: string;
   toolName: ToolName;
   args: Record<string, unknown>;
   signal: AbortSignal;
 }): { id: string; promise: Promise<boolean> } {
-  const id = randomUUID();
+  const id = input.id?.trim() || randomUUID();
 
   const promise = new Promise<boolean>((resolve) => {
     const finish = (approved: boolean) => {

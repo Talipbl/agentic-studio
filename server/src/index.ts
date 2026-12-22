@@ -123,9 +123,17 @@ import {
   cancelWorkflowRun,
   getWorkflowRun,
   listWorkflowRuns,
-  runSequentialWorkflow,
-  runTeamWorkflow,
 } from "./workflow-runner.ts";
+import {
+  listWorkflowRunCheckpoints,
+  runWorkflowWithLangGraph,
+} from "./graphs/workflow-graph.ts";
+import { listOrchestrationRunCheckpoints } from "./graphs/orchestrator-graph.ts";
+import {
+  findInterruptedRunByApprovalId,
+  listInterruptedOrchestrationRuns,
+  listPersistedPendingApprovals,
+} from "./graphs/hitl-store.ts";
 import {
   DOMAIN_LABELS,
   TASK_DOMAINS,
@@ -157,6 +165,7 @@ import {
   getDetachedRunRecord,
   getLatestSessionRunRecord,
   startDetachedOrchestration,
+  startDetachedOrchestrationResume,
   subscribeToDetachedRun,
   toRunSummary,
   type DetachedRunRecord,
@@ -377,7 +386,15 @@ app.post("/workspace/pick", async (c) => {
 });
 
 app.get("/approvals/pending", (c) => {
-  return c.json({ approvals: listPendingApprovals() });
+  const inMemory = listPendingApprovals();
+  const persisted = listPersistedPendingApprovals(db);
+  const byId = new Map(inMemory.map((item) => [item.id, item]));
+  for (const item of persisted) {
+    if (!byId.has(item.id)) {
+      byId.set(item.id, item);
+    }
+  }
+  return c.json({ approvals: Array.from(byId.values()) });
 });
 
 app.post("/approvals/:id", async (c) => {
@@ -385,8 +402,23 @@ app.post("/approvals/:id", async (c) => {
   if (!body || typeof body.approved !== "boolean") {
     throw new HttpError(400, "approved (boolean) alanı gereklidir.");
   }
-  const found = resolveApproval(c.req.param("id"), body.approved);
-  return found ? c.json({ ok: true }) : notFound(c, "Bekleyen onay isteği bulunamadı.");
+  const approvalId = c.req.param("id");
+  const found = resolveApproval(approvalId, body.approved);
+  if (found) {
+    return c.json({ ok: true });
+  }
+  // Sunucu yeniden başlatması sonrası bellekte olmayan, SQLite checkpoint'te bekleyen HITL onayı
+  const interrupted = findInterruptedRunByApprovalId(db, approvalId);
+  if (interrupted) {
+    const rec = startDetachedOrchestrationResume(db, interrupted.runId, {
+      approved: body.approved,
+      notifyOnDone: true,
+    });
+    if (rec) {
+      return c.json({ ok: true, resumedRunId: rec.runId });
+    }
+  }
+  return notFound(c, "Bekleyen onay isteği bulunamadı.");
 });
 
 // ---- Oturumlu CLI araçları ----
@@ -1059,8 +1091,7 @@ app.post("/workflows/:id/run", async (c) => {
     const send = (payload: Record<string, unknown>) =>
       stream.writeSSE({ data: JSON.stringify(payload) });
 
-    const runner = workflow.mode === "team" ? runTeamWorkflow : runSequentialWorkflow;
-    await runner(
+    await runWorkflowWithLangGraph(
       db,
       workflow,
       {
@@ -1092,6 +1123,16 @@ app.get("/workflow-runs", (c) => {
 app.get("/workflow-runs/:id", (c) => {
   const detail = getWorkflowRun(db, c.req.param("id"));
   return detail ? c.json(detail) : notFound(c, "Akış kaydı bulunamadı.");
+});
+
+app.get("/workflow-runs/:id/checkpoints", async (c) => {
+  const runId = c.req.param("id");
+  const detail = getWorkflowRun(db, runId);
+  if (!detail) {
+    return notFound(c, "Akış kaydı bulunamadı.");
+  }
+  const checkpoints = await listWorkflowRunCheckpoints(db, runId);
+  return c.json({ runId, checkpoints });
 });
 
 app.post("/workflow-runs/:id/cancel", (c) => {
@@ -1602,6 +1643,41 @@ app.get("/orchestrator/runs/:runId/status", (c) => {
     return notFound(c, "Aktif çalışma bulunamadı.");
   }
   return c.json({ steps: telemetry });
+});
+
+app.get("/orchestrator/runs/interrupted", (c) => {
+  const runs = listInterruptedOrchestrationRuns(db).map((run) => ({
+    runId: run.runId,
+    studioSessionId: run.studioSessionId,
+    task: run.plan.task,
+    status: run.status,
+    pendingApprovalId: run.pendingApprovalId,
+    pendingApproval: run.pendingApproval,
+    updatedAt: run.updatedAt,
+  }));
+  return c.json({ runs });
+});
+
+app.post("/orchestrator/runs/:runId/resume", async (c) => {
+  const runId = c.req.param("runId");
+  const body = await c.req.json<{ approved?: unknown }>().catch(() => null);
+  if (!body || typeof body.approved !== "boolean") {
+    throw new HttpError(400, "approved (boolean) alanı gereklidir.");
+  }
+  const rec = startDetachedOrchestrationResume(db, runId, {
+    approved: body.approved,
+    notifyOnDone: true,
+  });
+  if (!rec) {
+    return notFound(c, "Duraklatılmış orkestrasyon çalıştırması bulunamadı.");
+  }
+  return streamDetachedRunOverSSE(c, rec, 0);
+});
+
+app.get("/orchestrator/runs/:runId/checkpoints", async (c) => {
+  const runId = c.req.param("runId");
+  const checkpoints = await listOrchestrationRunCheckpoints(db, runId);
+  return c.json({ runId, checkpoints });
 });
 
 app.post("/orchestrator/runs/:runId/message", async (c) => {

@@ -3,13 +3,17 @@ import type { AppDatabase } from "./db.ts";
 import { createNotification } from "./notifications.ts";
 import {
   cancelOrchestrationRun,
-  executeOrchestration,
   getActiveRunTelemetry,
   type ExistingGridAgent,
   type OrchestrationEvent,
   type OrchestratorPlan,
   type PriorStepContext,
 } from "./orchestrator.ts";
+import {
+  executeOrchestrationGraph,
+  resumeInterruptedOrchestration,
+} from "./graphs/orchestrator-graph.ts";
+import { getPersistedOrchestrationRun } from "./graphs/hitl-store.ts";
 import type { StepTelemetry } from "./supervisor.ts";
 
 export type SequencedOrchestrationEvent = {
@@ -203,10 +207,11 @@ export function startDetachedOrchestration(
         rec.task = resolvedPlan.task;
       }
 
-      await executeOrchestration(
+      await executeOrchestrationGraph(
         db,
         {
           runId,
+          studioSessionId,
           plan: resolvedPlan,
           workspaceDir: input.workspaceDir,
           projectId: input.projectId,
@@ -258,6 +263,110 @@ export function startDetachedOrchestration(
     } catch (error) {
       terminalStatus = controller.signal.aborted ? "stopped" : "failed";
       const message = error instanceof Error ? error.message : "Orkestrasyon akışı hata verdi.";
+      if (!sawTerminalEvent) {
+        appendEvent(rec, {
+          type: "orchestration_done",
+          status: terminalStatus,
+          finalOutput: message,
+          finalStepName: "Yönetici Ajan",
+        });
+      }
+    } finally {
+      finalizeRecord(rec, terminalStatus);
+    }
+  })();
+
+  return rec;
+}
+
+/**
+ * Sunucu yeniden başlatıldıktan veya bağlantı koptuktan sonra SQLite checkpoint'te
+ * `interrupted` olarak bekleyen bir LangGraph orkestrasyonunu detached run olarak devam ettirir.
+ */
+export function startDetachedOrchestrationResume(
+  db: AppDatabase,
+  runId: string,
+  options: { approved: boolean; notifyOnDone?: boolean },
+): DetachedRunRecord | null {
+  pruneExpiredRuns();
+  const persisted = getPersistedOrchestrationRun(db, runId);
+  if (!persisted || persisted.status !== "interrupted") {
+    return null;
+  }
+
+  const controller = new AbortController();
+  const rec: DetachedRunRecord = {
+    runId,
+    studioSessionId: persisted.studioSessionId,
+    task: persisted.plan.task,
+    status: "running",
+    startedAt: Date.now(),
+    finishedAt: null,
+    lastSeq: 0,
+    events: [],
+    controller,
+    subscribers: new Set(),
+    doneResolvers: new Set(),
+  };
+
+  runsById.set(runId, rec);
+  if (persisted.studioSessionId) {
+    latestRunIdBySession.set(persisted.studioSessionId, runId);
+  }
+
+  appendEvent(rec, { type: "run_started", runId });
+
+  void (async () => {
+    let terminalStatus: DetachedRunStatus = "completed";
+    let sawTerminalEvent = false;
+    try {
+      await resumeInterruptedOrchestration(
+        db,
+        runId,
+        {
+          approved: options.approved,
+          signal: controller.signal,
+        },
+        async (event) => {
+          if (event.type === "run_started") {
+            return;
+          }
+          if (event.type === "orchestration_done") {
+            sawTerminalEvent = true;
+            terminalStatus = event.status;
+            if (options.notifyOnDone !== false) {
+              try {
+                createNotification(db, {
+                  kind: event.status === "failed" ? "error" : "task_done",
+                  title:
+                    event.status === "completed"
+                      ? `Görev bitti: ${persisted.plan.task.slice(0, 72)}`
+                      : `Görev sonlandı (${event.status}): ${persisted.plan.task.slice(0, 60)}`,
+                  body: event.finalOutput
+                    ? event.finalOutput.slice(0, 140)
+                    : `Durum: ${event.status}`,
+                  sourceType: "orchestrator",
+                  sourceId: runId,
+                });
+              } catch {
+                // bildirim yazılamasa bile akış tamamlanır
+              }
+            }
+          }
+          appendEvent(rec, event);
+        },
+      );
+      if (!sawTerminalEvent) {
+        terminalStatus = controller.signal.aborted ? "stopped" : "completed";
+        appendEvent(rec, {
+          type: "orchestration_done",
+          status: terminalStatus,
+          finalOutput: controller.signal.aborted ? "Akış durduruldu." : "",
+        });
+      }
+    } catch (error) {
+      terminalStatus = controller.signal.aborted ? "stopped" : "failed";
+      const message = error instanceof Error ? error.message : "Orkestrasyon devam ettirilirken hata verdi.";
       if (!sawTerminalEvent) {
         appendEvent(rec, {
           type: "orchestration_done",

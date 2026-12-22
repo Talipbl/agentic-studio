@@ -390,6 +390,56 @@ CREATE TABLE IF NOT EXISTS studio_session_messages (
 );
 
 CREATE INDEX IF NOT EXISTS studio_session_messages_session ON studio_session_messages(session_id, sort_order);
+
+CREATE TABLE IF NOT EXISTS lg_checkpoints (
+  thread_id TEXT NOT NULL,
+  checkpoint_ns TEXT NOT NULL DEFAULT '',
+  checkpoint_id TEXT NOT NULL,
+  parent_checkpoint_id TEXT,
+  type TEXT NOT NULL,
+  checkpoint BLOB NOT NULL,
+  metadata_type TEXT NOT NULL,
+  metadata BLOB NOT NULL,
+  PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)
+);
+
+CREATE INDEX IF NOT EXISTS lg_checkpoints_thread_ns ON lg_checkpoints(thread_id, checkpoint_ns, checkpoint_id DESC);
+
+CREATE TABLE IF NOT EXISTS lg_checkpoint_writes (
+  thread_id TEXT NOT NULL,
+  checkpoint_ns TEXT NOT NULL DEFAULT '',
+  checkpoint_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  idx INTEGER NOT NULL,
+  channel TEXT NOT NULL,
+  type TEXT NOT NULL,
+  value BLOB NOT NULL,
+  task_path TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)
+);
+
+CREATE INDEX IF NOT EXISTS lg_checkpoint_writes_lookup ON lg_checkpoint_writes(thread_id, checkpoint_ns, checkpoint_id);
+
+CREATE TABLE IF NOT EXISTS lg_orchestration_runs (
+  run_id TEXT PRIMARY KEY,
+  studio_session_id TEXT,
+  plan_json TEXT NOT NULL,
+  workspace_dir TEXT NOT NULL,
+  project_id TEXT,
+  rag_enabled INTEGER,
+  rag_index_id TEXT,
+  prior_steps_json TEXT,
+  existing_agents_json TEXT,
+  intervention_note TEXT,
+  status TEXT NOT NULL DEFAULT 'running',
+  pending_approval_id TEXT,
+  pending_approval_json TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS lg_orchestration_runs_status ON lg_orchestration_runs(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS lg_orchestration_runs_approval ON lg_orchestration_runs(pending_approval_id);
 `;
 
 export function resolveDatabasePath(): string {
@@ -474,7 +524,7 @@ export function openDatabase(dbPath = resolveDatabasePath()): AppDatabase {
   db.prepare(
     `INSERT INTO settings (key, value) VALUES (?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
-  ).run("schema_version", "10");
+  ).run("schema_version", "12");
   return db;
 }
 
