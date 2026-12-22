@@ -703,6 +703,20 @@ export async function executeOrchestrationGraph(
           recordActivityTelemetry();
           enqueueCliRaw(stream, text);
         },
+        onQuestion: (view) => {
+          recordActivityTelemetry();
+          emitFromNode(config, {
+            type: "step_question_required",
+            stepIndex: idx,
+            questionId: view.id,
+            agentName: view.agentName,
+            question: view.question,
+            options: view.options,
+            allowFreeText: view.allowFreeText,
+            expiresAt: view.expiresAt,
+          });
+        },
+        questionContext: { agentName: resolvedStep.name },
         conversationHistory: existingAgent?.conversationHistory,
       },
     ).finally(() => flushCliRaw());

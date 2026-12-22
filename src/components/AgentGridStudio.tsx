@@ -22,6 +22,8 @@ import {
   rateEvaluation,
   respondToApproval,
   runSingleNode,
+  answerQuestion,
+  cancelQuestion,
   saveStudioSession,
   sendActiveRunMessage,
   updateProject,
@@ -34,6 +36,7 @@ import {
   type OrchestratorPlan,
   type OrchestratorPreset,
   type OrchestratorSettings,
+  type PendingQuestion,
   type PlannedStep,
   type PriorStepContext,
   type Project,
@@ -474,6 +477,10 @@ export function AgentGridStudio({
     }>;
     selectedOptionId: "single-fast" | "parallel-team" | "plan-build-review";
   } | null>(null);
+  const [pendingTaskQuestions, setPendingTaskQuestions] = useState<
+    Array<PendingQuestion & { taskId: string; stepIndex: number }>
+  >([]);
+  const [questionFreeTexts, setQuestionFreeTexts] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -1863,6 +1870,36 @@ export function AgentGridStudio({
             role: "agent",
             time: nowShort(),
             text: ev.message,
+          },
+        ],
+      }));
+    } else if (ev.type === "step_question_required") {
+      setPendingTaskQuestions((prev) =>
+        prev.some((q) => q.questionId === ev.questionId)
+          ? prev
+          : [
+              ...prev,
+              {
+                taskId,
+                stepIndex: ev.stepIndex,
+                questionId: ev.questionId,
+                agentName: ev.agentName,
+                question: ev.question,
+                options: ev.options,
+                allowFreeText: ev.allowFreeText,
+                expiresAt: ev.expiresAt,
+              },
+            ],
+      );
+      updateTask(taskId, (t) => ({
+        ...t,
+        chatMessages: [
+          ...t.chatMessages,
+          {
+            sender: ev.agentName || "Ajan",
+            role: "agent",
+            time: nowShort(),
+            text: ev.question,
           },
         ],
       }));
@@ -5506,6 +5543,124 @@ export function AgentGridStudio({
                     </div>
                   </div>
                 ))}
+
+              {pendingTaskQuestions
+                .filter((q) => q.taskId === activeTask.id)
+                .map((q) => {
+                  const freeText = questionFreeTexts[q.questionId] ?? "";
+                  const submitAnswer = async (optionId?: string) => {
+                    const text = freeText.trim();
+                    if (!optionId && !text) return;
+                    const chosenLabel = optionId
+                      ? q.options.find((o) => o.id === optionId)?.label ?? optionId
+                      : text;
+                    setPendingTaskQuestions((prev) =>
+                      prev.filter((item) => item.questionId !== q.questionId),
+                    );
+                    setQuestionFreeTexts((prev) => {
+                      const next = { ...prev };
+                      delete next[q.questionId];
+                      return next;
+                    });
+                    updateTask(activeTask.id, (t) => ({
+                      ...t,
+                      chatMessages: [
+                        ...t.chatMessages,
+                        {
+                          sender: "Kullanıcı",
+                          role: "user",
+                          time: nowShort(),
+                          text: `${q.agentName} için yanıt: ${chosenLabel}`,
+                        },
+                      ],
+                    }));
+                    try {
+                      await answerQuestion(q.questionId, optionId ? { optionId } : { text });
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : "Soru yanıtlanamadı.");
+                    }
+                  };
+                  const submitCancel = async () => {
+                    setPendingTaskQuestions((prev) =>
+                      prev.filter((item) => item.questionId !== q.questionId),
+                    );
+                    await cancelQuestion(q.questionId).catch(() => undefined);
+                  };
+                  return (
+                    <div
+                      key={q.questionId}
+                      className="ast-question-card"
+                      style={{ margin: "0 12px 10px" }}
+                      role="group"
+                      aria-label={`${q.agentName} sorusu`}
+                    >
+                      <div className="ast-question-head">
+                        <strong>{q.agentName} soruyor:</strong>
+                      </div>
+                      <div className="ast-question-text">{q.question}</div>
+                      {q.options.length > 0 && (
+                        <div className="ast-question-options">
+                          {q.options.map((option) => (
+                            <button
+                              key={option.id}
+                              type="button"
+                              className="studio-btn ast-question-option"
+                              title={option.description ?? option.label}
+                              onClick={() => void submitAnswer(option.id)}
+                            >
+                              <span className="ast-question-option-label">{option.label}</span>
+                              {option.description && (
+                                <span className="ast-question-option-desc">{option.description}</span>
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {q.allowFreeText && (
+                        <div className="ast-question-free">
+                          <input
+                            type="text"
+                            value={freeText}
+                            placeholder={
+                              q.options.length > 0
+                                ? "Ya da kendi yanıtınızı yazın…"
+                                : "Yanıtınızı yazın…"
+                            }
+                            onChange={(e) =>
+                              setQuestionFreeTexts((prev) => ({
+                                ...prev,
+                                [q.questionId]: e.target.value,
+                              }))
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                e.preventDefault();
+                                void submitAnswer();
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="studio-btn primary notif-action-btn"
+                            disabled={!freeText.trim()}
+                            onClick={() => void submitAnswer()}
+                          >
+                            Gönder
+                          </button>
+                        </div>
+                      )}
+                      <div className="notif-approval-actions">
+                        <button
+                          type="button"
+                          className="studio-btn danger-btn notif-action-btn"
+                          onClick={() => void submitCancel()}
+                        >
+                          İptal et
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
 
               {pendingPlanChoice && pendingPlanChoice.taskId === activeTask.id && (
                 <div

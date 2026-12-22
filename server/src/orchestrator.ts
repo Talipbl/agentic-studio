@@ -201,6 +201,16 @@ export type OrchestrationEvent =
     }
   | { type: "step_delta"; stepIndex: number; text: string }
   | { type: "step_activity"; stepIndex: number; text: string }
+  | {
+      type: "step_question_required";
+      stepIndex: number;
+      questionId: string;
+      agentName: string;
+      question: string;
+      options: Array<{ id: string; label: string; description?: string }>;
+      allowFreeText: boolean;
+      expiresAt: string;
+    }
   | { type: "step_cli_chunk"; stepIndex: number; stream: "stdout" | "stderr"; text: string }
   | { type: "step_done"; stepIndex: number; output: string; latencyMs: number }
   | { type: "step_stopped"; stepIndex: number; partialOutput: string; reason: string; latencyMs: number }

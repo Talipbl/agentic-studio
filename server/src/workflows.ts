@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "./db.ts";
 import { getAgent, type ToolName } from "./agents.ts";
 import type { ChatImage } from "./attachments.ts";
+import { askUser, type PendingQuestionView } from "./questions.ts";
 import { streamCompletion, type ChatTurn } from "./chat.ts";
 import { getAdapter, parseCliProviderId, runCliText } from "./cli-adapters/registry.ts";
 import { HttpError, getProviderRecord, listProviders } from "./providers.ts";
@@ -232,6 +233,8 @@ export type StepSessionOptions = {
   onSession?: (sessionId: string) => Promise<void> | void;
   onActivity?: (text: string) => Promise<void> | void;
   onRaw?: (stream: "stdout" | "stderr", text: string) => Promise<void> | void;
+  onQuestion?: (view: PendingQuestionView) => Promise<void> | void;
+  questionContext?: { chatId?: string | null; runId?: string | null; agentName?: string };
   conversationHistory?: Array<{ role: "user" | "assistant"; content: string }>;
 };
 
@@ -385,6 +388,19 @@ export async function executeStepTarget(
       const extraHookContexts: string[] = [];
       if (!allowed) {
         res = { ok: false, output: `Akış adımında "${tc.name}" aracı otomatik çalıştırılamaz.` };
+      } else if (tc.name === "ask_user" && sessionOptions?.onQuestion) {
+        const outcome = await askUser({
+          db,
+          chatId: sessionOptions.questionContext?.chatId ?? null,
+          agentId: step.agentId ?? null,
+          agentName: sessionOptions.questionContext?.agentName ?? step.name,
+          args: tc.args,
+          signal,
+          onQuestion: (view) => {
+            void sessionOptions.onQuestion?.(view);
+          },
+        });
+        res = { ok: outcome.ok, output: outcome.output };
       } else {
         const hookCtx = { workspaceDir, agentId: step.agentId ?? null, signal };
         const preHook = await runPreToolHooks(tc.name as ToolName, tc.args, hookCtx);
