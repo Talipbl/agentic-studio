@@ -1688,3 +1688,76 @@ export function exportStudioTaskMarkdown(input: {
 export function fetchAppVersion(): Promise<AppVersionResponse> {
   return request("/app/version");
 }
+
+// ---- Hooks Management ----
+
+export type HookEventName =
+  | "beforeSubmitPrompt"
+  | "preToolUse"
+  | "postToolUse"
+  | "postToolUseFailure"
+  | "beforeShellExecution"
+  | "afterShellExecution"
+  | "beforeReadFile"
+  | "afterFileEdit"
+  | "beforeCliRun"
+  | "afterCliRun"
+  | "subagentStart"
+  | "subagentStop"
+  | "stop";
+
+export type HookScope = "user" | "project";
+
+export type HookDefinition = {
+  command: string;
+  type?: "command";
+  timeout?: number;
+  matcher?: string;
+  failClosed?: boolean;
+};
+
+export type HooksOverviewResponse = {
+  workspaceDir: string;
+  projectPath: string;
+  userPath: string;
+  projectExists: boolean;
+  userExists: boolean;
+  projectHooks: Partial<Record<HookEventName, HookDefinition[]>>;
+  userHooks: Partial<Record<HookEventName, HookDefinition[]>>;
+  errors: string[];
+  availableEvents: HookEventName[];
+};
+
+export type HookTestResult = {
+  ok: boolean;
+  permission: "allow" | "deny" | "ask";
+  userMessage?: string;
+  agentMessage?: string;
+  updatedInput?: Record<string, unknown>;
+  updatedPrompt?: string;
+  additionalContext?: string;
+  error?: string;
+};
+
+export function fetchHooks(workspaceDir?: string): Promise<HooksOverviewResponse> {
+  const qs = workspaceDir ? `?workspaceDir=${encodeURIComponent(workspaceDir)}` : "";
+  return request(`/hooks${qs}`);
+}
+
+export function saveHooks(input: {
+  scope: HookScope;
+  workspaceDir?: string;
+  hooks: Partial<Record<HookEventName, HookDefinition[]>>;
+}): Promise<HooksOverviewResponse> {
+  return request("/hooks", { method: "PUT", body: JSON.stringify(input) });
+}
+
+export function testHook(input: {
+  scope: HookScope;
+  workspaceDir?: string;
+  event: HookEventName;
+  hook: HookDefinition;
+  payload?: Record<string, unknown>;
+}): Promise<{ result: HookTestResult }> {
+  return request("/hooks/test", { method: "POST", body: JSON.stringify(input) });
+}

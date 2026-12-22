@@ -39,6 +39,19 @@ import {
 } from "./agents.ts";
 import { executeTool, getToolDefinitions, isRiskyTool } from "./tools.ts";
 import {
+  compileSingleHook,
+  dispatchHook,
+  getHooksOverview,
+  resolveUserHooksRoot,
+  runCommandHook,
+  runPostToolHooks,
+  runPreToolHooks,
+  saveHooksFile,
+  type HookDefinition,
+  type HookEventName,
+  type HookScope,
+} from "./hooks/index.ts";
+import {
   describeApproval,
   listPendingApprovals,
   requestApproval,
@@ -840,6 +853,91 @@ app.delete("/security/logs", (c) => {
   return c.json({ ok: true, deleted: clearCommandLogs(db) });
 });
 
+// ---- Hooks Management ----
+
+app.get("/hooks", (c) => {
+  const workspaceDir = c.req.query("workspaceDir")?.trim() || "";
+  return c.json(getHooksOverview(workspaceDir || null));
+});
+
+app.put("/hooks", async (c) => {
+  const body = await c.req
+    .json<{
+      scope?: unknown;
+      workspaceDir?: unknown;
+      hooks?: unknown;
+    }>()
+    .catch(() => null);
+  const scope = body?.scope === "user" || body?.scope === "project" ? (body.scope as HookScope) : null;
+  if (!scope) {
+    throw new HttpError(400, "Geçerli kapsam seçin: project veya user.");
+  }
+  const workspaceDir =
+    typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
+      ? body.workspaceDir.trim()
+      : "";
+  if (scope === "project" && !workspaceDir) {
+    throw new HttpError(400, "Proje hook'u kaydetmek için klasöre bağlı bir proje seçin.");
+  }
+  if (!body?.hooks || typeof body.hooks !== "object" || Array.isArray(body.hooks)) {
+    throw new HttpError(400, "hooks alanı nesne olmalıdır.");
+  }
+  const saved = saveHooksFile({
+    scope,
+    workspaceDir,
+    hooks: body.hooks as Partial<Record<HookEventName, HookDefinition[]>>,
+  });
+  if (!saved.ok) {
+    throw new HttpError(400, saved.error);
+  }
+  return c.json(getHooksOverview(workspaceDir || null));
+});
+
+app.post("/hooks/test", async (c) => {
+  const body = await c.req
+    .json<{
+      scope?: unknown;
+      workspaceDir?: unknown;
+      event?: unknown;
+      hook?: unknown;
+      payload?: unknown;
+    }>()
+    .catch(() => null);
+  const scope = body?.scope === "user" || body?.scope === "project" ? (body.scope as HookScope) : "project";
+  const workspaceDir =
+    typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
+      ? body.workspaceDir.trim()
+      : "";
+  if (scope === "project" && !workspaceDir) {
+    throw new HttpError(400, "Proje hook'unu test etmek için klasöre bağlı bir proje seçin.");
+  }
+  const event = typeof body?.event === "string" ? (body.event as HookEventName) : "preToolUse";
+  const hookDef = body?.hook as HookDefinition | undefined;
+  const rootDir = scope === "user" ? resolveUserHooksRoot() : workspaceDir;
+  const compiled = compileSingleHook(scope, rootDir, event, hookDef as HookDefinition);
+  if (!compiled.ok) {
+    throw new HttpError(400, compiled.error);
+  }
+  const extraPayload =
+    body?.payload && typeof body.payload === "object" && !Array.isArray(body.payload)
+      ? (body.payload as Record<string, unknown>)
+      : {};
+  const result = await runCommandHook(
+    compiled.hook,
+    {
+      hook_event_name: event,
+      workspace_dir: workspaceDir,
+      session_id: "test-session",
+      chat_id: "test-chat",
+      run_id: "test-run",
+      agent_id: "test-agent",
+      ...extraPayload,
+    },
+    c.req.raw.signal,
+  );
+  return c.json({ result });
+});
+
 // ---- Markdown Export (Stage 7: RAG-46) ----
 
 app.post("/export/chat/:id", async (c) => {
@@ -1100,6 +1198,25 @@ app.post("/workflows/:id/run", async (c) => {
       ? { providerId: fallbackProviderId, model: fallbackModelName }
       : null;
 
+  const wfPromptHook = await dispatchHook(
+    "beforeSubmitPrompt",
+    { workspaceDir, signal: c.req.raw.signal },
+    { prompt: input, source: "workflow", workflow_id: workflow.id, workflow_name: workflow.name },
+    "UserPromptSubmit",
+  );
+  if (wfPromptHook.permission === "deny") {
+    throw new HttpError(
+      403,
+      wfPromptHook.userMessage ?? wfPromptHook.agentMessage ?? "Hook iş akışı girdisini engelledi.",
+    );
+  }
+  const effectiveWorkflowInput = [
+    ...(wfPromptHook.additionalContexts.length > 0
+      ? [`[Hook bağlamı]\n${wfPromptHook.additionalContexts.join("\n\n")}`]
+      : []),
+    wfPromptHook.updatedPrompt ?? input,
+  ].join("\n\n");
+
   return streamSSE(c, async (stream) => {
     const send = (payload: Record<string, unknown>) =>
       stream.writeSSE({ data: JSON.stringify(payload) });
@@ -1108,17 +1225,22 @@ app.post("/workflows/:id/run", async (c) => {
       db,
       workflow,
       {
-        input,
+        input: effectiveWorkflowInput,
         workspaceDir,
         signal: c.req.raw.signal,
         fallbackModel,
       },
       async (event) => {
         if (event.type === "run_done") {
+          void dispatchHook(
+            "stop",
+            { workspaceDir, runId: event.runId },
+            { source: "workflow", workflow_id: workflow.id, status: event.status },
+          );
           createNotification(db, {
             kind: "task_done",
             title: `İş akışı tamamlandı: ${workflow.name}`,
-            body: input.slice(0, 140),
+            body: effectiveWorkflowInput.slice(0, 140),
             sourceType: "workflow",
             sourceId: event.runId,
           });
@@ -1839,6 +1961,26 @@ app.post("/chats/:id/messages", async (c) => {
     throw new HttpError(400, "Mesaj boş olamaz.");
   }
 
+  const requestedAgentId =
+    typeof body?.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : null;
+  const promptHook = await dispatchHook(
+    "beforeSubmitPrompt",
+    { workspaceDir, chatId, agentId: requestedAgentId, signal: c.req.raw.signal },
+    { prompt: content, source: "chat" },
+    "UserPromptSubmit",
+  );
+  if (promptHook.permission === "deny") {
+    throw new HttpError(
+      403,
+      promptHook.userMessage ?? promptHook.agentMessage ?? "Hook mesaj gönderimini engelledi.",
+    );
+  }
+  const effectiveContent = promptHook.updatedPrompt ?? content;
+  const promptHookContextBlock =
+    promptHook.additionalContexts.length > 0
+      ? `[Hook bağlamı]\n${promptHook.additionalContexts.join("\n\n")}`
+      : "";
+
   const cliToolId =
     typeof body?.cliToolId === "string" && body.cliToolId.trim() ? body.cliToolId.trim() : null;
 
@@ -1855,12 +1997,12 @@ app.post("/chats/:id/messages", async (c) => {
     const isPersonalAssistant = cliAgent?.id === "builtin-asistan";
 
     const label = cliModel ? `${adapter.name} · ${cliModel}` : `${adapter.name} (oturumlu)`;
-    appendMessage(db, chatId, "user", content, null);
-    touchChat(db, chatId, null, label, content, cliAgent?.id ?? null);
+    appendMessage(db, chatId, "user", effectiveContent, null);
+    touchChat(db, chatId, null, label, effectiveContent, cliAgent?.id ?? null);
 
     const ragFields = readRagFields(body);
     const grounding = await buildGroundingContext(db, {
-      query: content,
+      query: effectiveContent,
       workspaceDir,
       ragEnabled: ragFields.ragEnabled,
       ragIndexId: ragFields.ragIndexId,
@@ -1869,6 +2011,9 @@ app.post("/chats/:id/messages", async (c) => {
     const promptParts: string[] = [];
     if (cliAgent?.systemPrompt) {
       promptParts.push(cliAgent.systemPrompt);
+    }
+    if (promptHookContextBlock) {
+      promptParts.push(promptHookContextBlock);
     }
     if (isPersonalAssistant) {
       promptParts.push(buildAssistantContextBlock(db));
@@ -1917,8 +2062,28 @@ app.post("/chats/:id/messages", async (c) => {
           for (let i = 0; i < parsed.actions.length; i++) {
             const act = parsed.actions[i];
             const callId = `cli_act_${Date.now()}_${i}`;
-            await send({ type: "tool_call", id: callId, name: act.tool, args: act.args });
-            const res = await executeTool(act.tool, act.args, workspaceDir, db);
+            const hookCtx = {
+              workspaceDir,
+              chatId,
+              agentId: cliAgent?.id ?? null,
+              signal: c.req.raw.signal,
+            };
+            const preHook = await runPreToolHooks(act.tool, act.args, hookCtx);
+            const effectiveArgs = preHook.args;
+            await send({ type: "tool_call", id: callId, name: act.tool, args: effectiveArgs });
+            let res: { ok: boolean; output: string };
+            if (preHook.permission === "deny" || preHook.permission === "ask") {
+              res = {
+                ok: false,
+                output:
+                  preHook.agentMessage ??
+                  preHook.userMessage ??
+                  `Hook "${act.tool}" aracını engelledi.`,
+              };
+            } else {
+              res = await executeTool(act.tool, effectiveArgs, workspaceDir, db);
+              await runPostToolHooks(act.tool, effectiveArgs, res, hookCtx);
+            }
             await send({
               type: "tool_result",
               id: callId,
@@ -1935,10 +2100,15 @@ app.post("/chats/:id/messages", async (c) => {
           recordMemoryItem(db, {
             kind: "chat",
             sourceId: chatId,
-            title: content.slice(0, 120),
+            title: effectiveContent.slice(0, 120),
             content: finalAnswer.slice(0, 2000),
           });
         }
+        await dispatchHook(
+          "stop",
+          { workspaceDir, chatId, agentId: cliAgent?.id ?? null },
+          { source: "chat_cli", status: "completed" },
+        );
         await send({ type: "done", message: saved, sources: grounding.sources });
       } catch (error) {
         if (c.req.raw.signal.aborted) {
@@ -1971,12 +2141,12 @@ app.post("/chats/:id/messages", async (c) => {
     throw new HttpError(400, "Seçilen sağlayıcı bulunamadı.");
   }
 
-  appendMessage(db, chatId, "user", content, null);
-  touchChat(db, chatId, providerId, model, content, agent?.id ?? null);
+  appendMessage(db, chatId, "user", effectiveContent, null);
+  touchChat(db, chatId, providerId, model, effectiveContent, agent?.id ?? null);
 
   const ragFields = readRagFields(body);
   const grounding = await buildGroundingContext(db, {
-    query: content,
+    query: effectiveContent,
     workspaceDir,
     ragEnabled: ragFields.ragEnabled,
     ragIndexId: ragFields.ragIndexId,
@@ -1985,6 +2155,9 @@ app.post("/chats/:id/messages", async (c) => {
   const history: ChatTurn[] = [];
   if (agent?.systemPrompt) {
     history.push({ role: "system", content: agent.systemPrompt });
+  }
+  if (promptHookContextBlock) {
+    history.push({ role: "system", content: promptHookContextBlock });
   }
   if (grounding.text) {
     history.push({ role: "system", content: grounding.text });
@@ -2039,60 +2212,89 @@ app.post("/chats/:id/messages", async (c) => {
         });
 
         for (const tc of toolCalls) {
-          await send({ type: "tool_call", id: tc.id, name: tc.name, args: tc.args });
+          const hookCtx = {
+            workspaceDir,
+            chatId,
+            agentId: agent?.id ?? null,
+            signal: c.req.raw.signal,
+          };
 
           let result: { ok: boolean; output: string };
+          let effectiveArgs = tc.args;
+          const extraHookContexts: string[] = [];
+
           if (!allowedTools.has(tc.name as ToolName)) {
+            await send({ type: "tool_call", id: tc.id, name: tc.name, args: tc.args });
             result = { ok: false, output: `Bu ajanın "${tc.name}" aracını kullanma izni yok.` };
-          } else if (isRiskyTool(tc.name as ToolName)) {
-            const toolName = tc.name as ToolName;
-            const approval = requestApproval({
-              chatId,
-              toolName,
-              args: tc.args,
-              signal: c.req.raw.signal,
-            });
-            const approvalSummary = describeApproval(toolName, tc.args);
-            createNotification(db, {
-              kind: "approval_required",
-              title: "Onay bekleniyor",
-              body: approvalSummary,
-              sourceType: "approval",
-              sourceId: approval.id,
-            });
-            await send({
-              type: "approval_required",
-              approvalId: approval.id,
-              toolName,
-              args: tc.args,
-              summary: approvalSummary,
-            });
-            const approved = await approval.promise;
-            if (c.req.raw.signal.aborted) {
-              return;
-            }
-            if (!approved) {
-              recordCommandLog(db, {
-                toolName,
-                command:
-                  typeof tc.args.command === "string"
-                    ? tc.args.command
-                    : typeof tc.args.path === "string"
-                      ? tc.args.path
-                      : JSON.stringify(tc.args),
-                workspaceDir,
-                sandboxMode: getSandboxMode(db),
-                status: "denied",
-                approved: false,
-                durationMs: 0,
-                outputPreview: "Kullanıcı bu işlemi reddetti.",
-              });
-              result = { ok: false, output: "Kullanıcı bu işlemi reddetti." };
-            } else {
-              result = await executeTool(toolName, tc.args, workspaceDir, db);
-            }
           } else {
-            result = await executeTool(tc.name as ToolName, tc.args, workspaceDir, db);
+            const toolName = tc.name as ToolName;
+            const preHook = await runPreToolHooks(toolName, tc.args, hookCtx);
+            effectiveArgs = preHook.args;
+            extraHookContexts.push(...preHook.additionalContexts);
+            await send({ type: "tool_call", id: tc.id, name: tc.name, args: effectiveArgs });
+
+            if (preHook.permission === "deny") {
+              result = {
+                ok: false,
+                output:
+                  preHook.agentMessage ??
+                  preHook.userMessage ??
+                  `Hook "${toolName}" aracını engelledi.`,
+              };
+            } else if (isRiskyTool(toolName) || preHook.permission === "ask") {
+              const approval = requestApproval({
+                chatId,
+                toolName,
+                args: effectiveArgs,
+                signal: c.req.raw.signal,
+              });
+              const approvalSummary =
+                preHook.userMessage ?? describeApproval(toolName, effectiveArgs);
+              createNotification(db, {
+                kind: "approval_required",
+                title: "Onay bekleniyor",
+                body: approvalSummary,
+                sourceType: "approval",
+                sourceId: approval.id,
+              });
+              await send({
+                type: "approval_required",
+                approvalId: approval.id,
+                toolName,
+                args: effectiveArgs,
+                summary: approvalSummary,
+              });
+              const approved = await approval.promise;
+              if (c.req.raw.signal.aborted) {
+                return;
+              }
+              if (!approved) {
+                recordCommandLog(db, {
+                  toolName,
+                  command:
+                    typeof effectiveArgs.command === "string"
+                      ? effectiveArgs.command
+                      : typeof effectiveArgs.path === "string"
+                        ? effectiveArgs.path
+                        : JSON.stringify(effectiveArgs),
+                  workspaceDir,
+                  sandboxMode: getSandboxMode(db),
+                  status: "denied",
+                  approved: false,
+                  durationMs: 0,
+                  outputPreview: "Kullanıcı bu işlemi reddetti.",
+                });
+                result = { ok: false, output: "Kullanıcı bu işlemi reddetti." };
+              } else {
+                result = await executeTool(toolName, effectiveArgs, workspaceDir, db);
+                const postHook = await runPostToolHooks(toolName, effectiveArgs, result, hookCtx);
+                extraHookContexts.push(...postHook.additionalContexts);
+              }
+            } else {
+              result = await executeTool(toolName, effectiveArgs, workspaceDir, db);
+              const postHook = await runPostToolHooks(toolName, effectiveArgs, result, hookCtx);
+              extraHookContexts.push(...postHook.additionalContexts);
+            }
           }
 
           await send({
@@ -2109,6 +2311,12 @@ app.post("/chats/:id/messages", async (c) => {
             name: tc.name,
             content: result.output,
           });
+          if (extraHookContexts.length > 0) {
+            history.push({
+              role: "system",
+              content: `[Hook bağlamı]\n${extraHookContexts.join("\n\n")}`,
+            });
+          }
         }
       }
 
@@ -2119,10 +2327,15 @@ app.post("/chats/:id/messages", async (c) => {
         recordMemoryItem(db, {
           kind: "chat",
           sourceId: chatId,
-          title: content.slice(0, 120),
+          title: effectiveContent.slice(0, 120),
           content: fullAnswer.trim().slice(0, 2000),
         });
       }
+      await dispatchHook(
+        "stop",
+        { workspaceDir, chatId, agentId: agent?.id ?? null },
+        { source: "chat", status: "completed" },
+      );
       await send({ type: "done", message: saved, sources: grounding.sources });
     } catch (error) {
       if (c.req.raw.signal.aborted) {

@@ -11,6 +11,7 @@ import {
 } from "@langchain/langgraph";
 import { getAgent, updateAgent } from "../agents.ts";
 import { describeApproval, requestApproval } from "../approvals.ts";
+import { dispatchHook } from "../hooks/index.ts";
 import { recordTaskEvaluation } from "../capabilities.ts";
 import { createChat } from "../chat.ts";
 import { getAdapter, toCliProviderId } from "../cli-adapters/registry.ts";
@@ -929,6 +930,35 @@ export async function executeOrchestrationGraph(
               subStep.depth = currentDepth + 1;
               subStep.checkAfterSec = req.checkAfterSec;
             }
+            const subHook = await dispatchHook(
+              "subagentStart",
+              {
+                workspaceDir,
+                runId,
+                sessionId: plan.planId,
+                agentId: subStep.targetId,
+                signal: stepController.signal,
+              },
+              {
+                parent_step_id: step.id,
+                subagent_name: subStep.name,
+                target_type: subStep.targetType,
+                target_id: subStep.targetId,
+                instruction: subStep.instruction,
+              },
+              subStep.name,
+            );
+            if (subHook.permission === "deny") {
+              emitFromNode(config, {
+                type: "step_activity",
+                stepIndex: idx,
+                text:
+                  subHook.userMessage ??
+                  subHook.agentMessage ??
+                  `Hook alt ajan başlatmayı engelledi: ${subStep.name}`,
+              });
+              continue;
+            }
             const newIdx = steps.length;
             steps.push(subStep);
             idToIndex.set(subId, newIdx);
@@ -1010,6 +1040,22 @@ export async function executeOrchestrationGraph(
           for (const sIdx of activeRoundIndices) {
             const childStep = steps[sIdx];
             const childOut = outputs.get(sIdx);
+            await dispatchHook(
+              "subagentStop",
+              {
+                workspaceDir,
+                runId,
+                sessionId: plan.planId,
+                agentId: childStep?.targetId ?? null,
+              },
+              {
+                parent_step_id: step.id,
+                subagent_name: childStep?.name ?? `step-${sIdx}`,
+                status: childOut?.status ?? "done",
+                output: (childOut?.output ?? "").slice(0, 4096),
+              },
+              childStep?.name ?? "",
+            );
           }
 
           if (stepController.signal.aborted) {
@@ -1630,6 +1676,22 @@ export async function executeOrchestrationGraph(
   const graph = new StateGraph(OrchestratorGraphStateAnnotation)
     .addNode("prepare_context", async (_state, config) => {
       emitFromNode(config, { type: "run_started", runId });
+      const promptHook = await dispatchHook(
+        "beforeSubmitPrompt",
+        { workspaceDir, runId, sessionId: plan.planId, signal: runController.signal },
+        { prompt: plan.task, source: "orchestrator" },
+        "UserPromptSubmit",
+      );
+      if (promptHook.permission === "deny") {
+        throw new Error(
+          promptHook.userMessage ??
+            promptHook.agentMessage ??
+            "Hook orkestrasyon görevini engelledi.",
+        );
+      }
+      if (promptHook.updatedPrompt) {
+        plan.task = promptHook.updatedPrompt;
+      }
       const grounding = await buildGroundingContext(db, {
         query: plan.task,
         workspaceDir,
@@ -1637,7 +1699,14 @@ export async function executeOrchestrationGraph(
         ragEnabled: input.ragEnabled,
         ragIndexId: input.ragIndexId,
       });
-      projectContext = grounding.text;
+      projectContext = [
+        ...(promptHook.additionalContexts.length > 0
+          ? [`[Hook bağlamı]\n${promptHook.additionalContexts.join("\n\n")}`]
+          : []),
+        grounding.text,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
 
       if (grounding.sources.length > 0) {
         emitFromNode(config, {
@@ -1886,6 +1955,16 @@ export async function executeOrchestrationGraph(
           // bellek yazılamazsa akışı bozma
         }
       }
+
+      await dispatchHook(
+        "stop",
+        { workspaceDir, runId, sessionId: plan.planId },
+        {
+          source: "orchestrator",
+          status: finalStatus,
+          final_step_name: finalStepName ?? null,
+        },
+      );
 
       emitFromNode(config, {
         type: "orchestration_done",

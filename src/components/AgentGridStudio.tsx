@@ -62,7 +62,8 @@ export type SecondaryView =
   | "workflows"
   | "rag"
   | "assistant"
-  | "security";
+  | "security"
+  | "hooks";
 
 type Props = {
   agents: Agent[];
@@ -486,6 +487,7 @@ export function AgentGridStudio({
           "3": "rag",
           "4": "workflows",
           "5": "security",
+          "6": "hooks",
         };
         if (e.key in viewMap) {
           e.preventDefault();
@@ -3683,6 +3685,7 @@ export function AgentGridStudio({
                       rag: "RAG",
                       assistant: "Asistan",
                       security: "Güvenlik",
+                      hooks: "Hook Yönetimi",
                     } as Record<string, string>
                   )[secondaryView] ?? secondaryView
                 : activeTask?.title}
@@ -4094,6 +4097,13 @@ export function AgentGridStudio({
                 onClick={() => onChangeSecondaryView(secondaryView === "security" ? null : "security")}
               >
                 Güvenlik
+              </button>
+              <button
+                type="button"
+                className={secondaryView === "hooks" ? "sidebar-mini-btn active" : "sidebar-mini-btn"}
+                onClick={() => onChangeSecondaryView(secondaryView === "hooks" ? null : "hooks")}
+              >
+                Hook'lar
               </button>
               <button
                 type="button"

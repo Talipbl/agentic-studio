@@ -1,5 +1,12 @@
 import type { AppDatabase } from "../db.ts";
-import type { CliToolAdapter, CliToolModelRecord, CliToolStatus } from "./types.ts";
+import { dispatchHook } from "../hooks/index.ts";
+import type {
+  CliRunEvent,
+  CliRunInput,
+  CliToolAdapter,
+  CliToolModelRecord,
+  CliToolStatus,
+} from "./types.ts";
 import { antigravityAdapter } from "./antigravity.ts";
 import { cursorAdapter } from "./cursor.ts";
 import { codexAdapter } from "./codex.ts";
@@ -8,8 +15,90 @@ import { OPTIONAL_ADAPTERS } from "./optional.ts";
 
 const adapters = new Map<string, CliToolAdapter>();
 
+function wrapAdapterWithHooks(adapter: CliToolAdapter): CliToolAdapter {
+  return {
+    id: adapter.id,
+    name: adapter.name,
+    description: adapter.description,
+    binary: adapter.binary,
+    optional: adapter.optional,
+    loginHint: adapter.loginHint,
+    checkStatus: () => adapter.checkStatus(),
+    listModels: adapter.listModels ? () => adapter.listModels!() : undefined,
+    async *run(input: CliRunInput): AsyncGenerator<CliRunEvent> {
+      const hookCtx = {
+        workspaceDir: input.workspaceDir,
+        sessionId: input.sessionId ?? null,
+        signal: input.signal,
+      };
+      const pre = await dispatchHook(
+        "beforeCliRun",
+        hookCtx,
+        {
+          cli_tool_id: adapter.id,
+          prompt: input.prompt,
+          model: input.model ?? null,
+          mode: input.mode ?? null,
+        },
+        adapter.id,
+      );
+      if (pre.permission === "deny" || pre.permission === "ask") {
+        yield {
+          type: "error",
+          message:
+            pre.userMessage ??
+            pre.agentMessage ??
+            `Hook "${adapter.id}" CLI çalıştırmasını engelledi.`,
+        };
+        return;
+      }
+
+      const effectivePrompt = [
+        ...(pre.additionalContexts.length > 0
+          ? [`[Hook bağlamı]\n${pre.additionalContexts.join("\n\n")}`]
+          : []),
+        pre.updatedPrompt ?? input.prompt,
+      ].join("\n\n");
+
+      let output = "";
+      let exitCode: number | null = null;
+      let ok = true;
+
+      try {
+        for await (const ev of adapter.run({ ...input, prompt: effectivePrompt })) {
+          if (ev.type === "delta") {
+            output += ev.text;
+          } else if (ev.type === "done") {
+            exitCode = ev.exitCode;
+            ok = ev.exitCode === 0;
+          } else if (ev.type === "error") {
+            ok = false;
+          }
+          yield ev;
+        }
+      } catch (err) {
+        ok = false;
+        throw err;
+      } finally {
+        await dispatchHook(
+          "afterCliRun",
+          { workspaceDir: input.workspaceDir, sessionId: input.sessionId ?? null },
+          {
+            cli_tool_id: adapter.id,
+            prompt: effectivePrompt,
+            output: output.slice(0, 8192),
+            exit_code: exitCode,
+            ok,
+          },
+          adapter.id,
+        );
+      }
+    },
+  };
+}
+
 export function registerAdapter(adapter: CliToolAdapter): void {
-  adapters.set(adapter.id, adapter);
+  adapters.set(adapter.id, wrapAdapterWithHooks(adapter));
 }
 
 registerAdapter(antigravityAdapter);

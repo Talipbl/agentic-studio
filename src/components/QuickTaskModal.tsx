@@ -84,6 +84,7 @@ export function QuickTaskModal({ open, onClose, onLaunchTask, onNavigate }: Prop
               ["rag", "RAG (Ctrl+3)"],
               ["workflows", "İş Akışları (Ctrl+4)"],
               ["security", "Güvenlik (Ctrl+5)"],
+              ["hooks", "Hook'lar (Ctrl+6)"],
               ["agents", "Ajanlar"],
               ["providers", "Sağlayıcılar"],
             ] as Array<[SecondaryView, string]>

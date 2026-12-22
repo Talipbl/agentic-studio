@@ -55,3 +55,55 @@ docker compose up --build -d
 - Python RAG servisi: `http://localhost:47822/health`
 
 Durdurmak için `docker compose down` (veriler `server-data`, `rag-data`, `rag-cache` volume'larında kalıcıdır).
+
+## Komut Hook Sistemi
+
+Ajan, araç, CLI ve orkestrasyon olaylarında özel komut/script çalıştırmak için JSON tabanlı hook dosyaları tanımlanabilir:
+
+- **Proje hook'ları**: `<workspaceDir>/.agentic/hooks.json` (komut yolları çalışma klasörüne göredir)
+- **Kullanıcı hook'ları**: `%APPDATA%/MultiAgentRAG/hooks.json` (komut yolları bu klasöre göredir; önce kullanıcı, sonra proje hook'ları çalışır)
+
+### Örnek `.agentic/hooks.json`
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "command": "node .agentic/hooks/guard-write.mjs",
+        "matcher": "write_file|run_terminal",
+        "timeout": 10,
+        "failClosed": true
+      }
+    ]
+  }
+}
+```
+
+### Örnek Node Script (`.agentic/hooks/guard-write.mjs`)
+
+```js
+let raw = "";
+process.stdin.on("data", (chunk) => (raw += chunk));
+process.stdin.on("end", () => {
+  const input = JSON.parse(raw);
+  const target = String(input.tool_input?.path ?? "");
+  if (target.endsWith(".env")) {
+    process.stdout.write(
+      JSON.stringify({
+        permission: "deny",
+        user_message: ".env dosyasına yazma hook tarafından engellendi.",
+      }),
+    );
+    return;
+  }
+  process.stdout.write(JSON.stringify({ permission: "allow" }));
+});
+```
+
+- Çıkış kodu `0`: stdout JSON kararı (`permission`: `allow` | `deny` | `ask`, `updated_input`, `updated_prompt`, `additional_context`).
+- Çıkış kodu `2`: işlemi doğrudan engeller (`deny`).
+- Diğer çıkış kodları varsayılan olarak fail-open davranır; `failClosed: true` ile engelleyici yapılır.
+- Desteklenen olaylar: `beforeSubmitPrompt`, `preToolUse`, `postToolUse`, `postToolUseFailure`, `beforeShellExecution`, `afterShellExecution`, `beforeReadFile`, `afterFileEdit`, `beforeCliRun`, `afterCliRun`, `subagentStart`, `subagentStop`, `stop`.
+

@@ -5,6 +5,7 @@ import { streamCompletion, type ChatTurn } from "./chat.ts";
 import { getAdapter, parseCliProviderId, runCliText } from "./cli-adapters/registry.ts";
 import { HttpError, getProviderRecord, listProviders } from "./providers.ts";
 import { executeTool, getToolDefinitions, isRiskyTool } from "./tools.ts";
+import { runPostToolHooks, runPreToolHooks } from "./hooks/index.ts";
 
 export type WorkflowMode = "sequential" | "team";
 export type StepTargetType = "agent" | "model" | "cli";
@@ -357,9 +358,28 @@ export async function executeStepTarget(
     for (const tc of toolCalls) {
       await sessionOptions?.onActivity?.(`tool:${tc.name}`);
       const allowed = safeTools.includes(tc.name as ToolName);
-      const res = allowed
-        ? await executeTool(tc.name as ToolName, tc.args, workspaceDir, db)
-        : { ok: false, output: `Akış adımında "${tc.name}" aracı otomatik çalıştırılamaz.` };
+      let res: { ok: boolean; output: string };
+      const extraHookContexts: string[] = [];
+      if (!allowed) {
+        res = { ok: false, output: `Akış adımında "${tc.name}" aracı otomatik çalıştırılamaz.` };
+      } else {
+        const hookCtx = { workspaceDir, agentId: step.agentId ?? null, signal };
+        const preHook = await runPreToolHooks(tc.name as ToolName, tc.args, hookCtx);
+        extraHookContexts.push(...preHook.additionalContexts);
+        if (preHook.permission === "deny" || preHook.permission === "ask") {
+          res = {
+            ok: false,
+            output:
+              preHook.agentMessage ??
+              preHook.userMessage ??
+              `Hook "${tc.name}" aracını engelledi.`,
+          };
+        } else {
+          res = await executeTool(tc.name as ToolName, preHook.args, workspaceDir, db);
+          const postHook = await runPostToolHooks(tc.name as ToolName, preHook.args, res, hookCtx);
+          extraHookContexts.push(...postHook.additionalContexts);
+        }
+      }
       await sessionOptions?.onActivity?.(`tool_done:${tc.name}`);
       history.push({
         role: "tool",
@@ -367,6 +387,12 @@ export async function executeStepTarget(
         name: tc.name,
         content: res.output,
       });
+      if (extraHookContexts.length > 0) {
+        history.push({
+          role: "system",
+          content: `[Hook bağlamı]\n${extraHookContexts.join("\n\n")}`,
+        });
+      }
     }
   }
 

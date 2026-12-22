@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "command": "node .agentic/hooks/guard-sensitive-files.mjs",
+        "matcher": "^(read_file|write_file)$",
+        "timeout": 10,
+        "failClosed": true
+      }
+    ],
+    "beforeShellExecution": [
+      {
+        "command": "node .agentic/hooks/guard-shell.mjs",
+        "timeout": 10,
+        "failClosed": true
+      }
+    ]
+  }
+}

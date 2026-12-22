@@ -26,6 +26,7 @@ import { ComparePanel } from "./components/ComparePanel";
 import { ProvidersPanel } from "./components/ProvidersPanel";
 import { RagPanel } from "./components/RagPanel";
 import { SecurityPanel } from "./components/SecurityPanel";
+import { HooksPanel } from "./components/HooksPanel";
 import { WorkflowsPanel } from "./components/WorkflowsPanel";
 import "./App.css";
 
@@ -170,6 +171,9 @@ export function App() {
     }
     if (secondaryView === "security") {
       return <SecurityPanel />;
+    }
+    if (secondaryView === "hooks") {
+      return <HooksPanel workspaceDir={workspaceDir} />;
     }
     if (secondaryView === "workflows") {
       return (
