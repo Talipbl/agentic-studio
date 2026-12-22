@@ -242,7 +242,9 @@ export const antigravityAdapter: CliToolAdapter = {
       args.push("--conversation", input.sessionId.trim());
     }
     if (input.mode === "plan" || input.mode === "ask") {
-      args.push("--mode", "plan");
+      // Headless (-p) modda onay soracak etkileşimli terminal olmadığı için
+      // plan modunda da salt-okuma araç izinlerinin otomatik reddedilmesini önle.
+      args.push("--mode", "plan", "--dangerously-skip-permissions");
     } else {
       args.push("--mode", "auto", "--dangerously-skip-permissions");
     }

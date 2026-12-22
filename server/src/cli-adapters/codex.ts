@@ -135,164 +135,229 @@ export const codexAdapter: CliToolAdapter = {
       return;
     }
 
+    const binaryPath = status.binaryPath;
     // codex exec varsayılanı salt okunur sandbox'tır; kodlama (agent) modunda çalışma klasörüne yazma yetkisi
     // verilmezse ajan dosya oluşturamaz. "exec resume" --sandbox bayrağını kabul etmediği için -c override kullanılır.
     const sandboxMode = input.mode === "plan" || input.mode === "ask" ? "read-only" : "workspace-write";
     const sandboxArgs = ["-c", `sandbox_mode="${sandboxMode}"`];
-    const args = input.sessionId?.trim()
-      ? ["exec", "resume", "--skip-git-repo-check", "--json", ...sandboxArgs]
-      : ["exec", "--skip-git-repo-check", "--json", ...sandboxArgs];
-    if (input.model?.trim()) {
-      args.push("--model", input.model.trim());
-    }
-    if (input.sessionId?.trim()) {
-      args.push(input.sessionId.trim());
-    }
-    args.push("-");
 
-    let lineBuffer = "";
-    let emittedText = "";
-    let emittedSessionId: string | null = null;
-    let stderrText = "";
+    const isStaleResumeError = (msg: string): boolean =>
+      /thread\/resume|no rollout found|rollout.*not found|thread.*not found/i.test(msg);
 
-    const parseCodexLine = (rawLine: string): CliRunEvent[] => {
-      const trimmed = rawLine.trim();
-      if (!trimmed) return [];
-      if (!trimmed.startsWith("{")) {
-        emittedText += `${rawLine}\n`;
-        return [{ type: "delta", text: `${rawLine}\n` }];
+    const runCodexPass = async function* (
+      sessionId: string | null,
+    ): AsyncGenerator<CliRunEvent | { type: "_stale_resume"; message: string }> {
+      const args = sessionId
+        ? ["exec", "resume", "--skip-git-repo-check", "--json", ...sandboxArgs]
+        : ["exec", "--skip-git-repo-check", "--json", ...sandboxArgs];
+      if (input.model?.trim()) {
+        args.push("--model", input.model.trim());
       }
-      try {
-        const obj = JSON.parse(trimmed) as {
-          type?: string;
-          thread_id?: string;
-          session_id?: string;
-          message?: string;
-          error?: { message?: string } | string;
-          delta?: string;
-          text?: string;
-          item?: {
+      if (sessionId) {
+        args.push(sessionId);
+      }
+      args.push("-");
+
+      let lineBuffer = "";
+      let emittedText = "";
+      let emittedSessionId: string | null = null;
+      let stderrText = "";
+
+      const parseCodexLine = (rawLine: string): CliRunEvent[] => {
+        const trimmed = rawLine.trim();
+        if (!trimmed) return [];
+        if (!trimmed.startsWith("{")) {
+          emittedText += `${rawLine}\n`;
+          return [{ type: "delta", text: `${rawLine}\n` }];
+        }
+        try {
+          const obj = JSON.parse(trimmed) as {
             type?: string;
+            thread_id?: string;
+            session_id?: string;
+            message?: string;
+            error?: { message?: string } | string;
+            delta?: string;
             text?: string;
-            command?: string;
-            aggregated_output?: string;
-            status?: string;
-            content?: Array<{ type?: string; text?: string }>;
+            item?: {
+              type?: string;
+              text?: string;
+              command?: string;
+              aggregated_output?: string;
+              status?: string;
+              content?: Array<{ type?: string; text?: string }>;
+            };
           };
-        };
-        const events: CliRunEvent[] = [];
-        const sid =
-          (typeof obj.thread_id === "string" && obj.thread_id.trim()) ||
-          (typeof obj.session_id === "string" && obj.session_id.trim()) ||
-          null;
-        if (sid && sid !== emittedSessionId) {
-          emittedSessionId = sid;
-          events.push({ type: "session", sessionId: sid });
-        }
+          const events: CliRunEvent[] = [];
+          const sid =
+            (typeof obj.thread_id === "string" && obj.thread_id.trim()) ||
+            (typeof obj.session_id === "string" && obj.session_id.trim()) ||
+            null;
+          if (sid && sid !== emittedSessionId) {
+            emittedSessionId = sid;
+            events.push({ type: "session", sessionId: sid });
+          }
 
-        if (obj.type === "error" || obj.type === "turn.failed") {
-          const msg =
-            (typeof obj.error === "string" ? obj.error : obj.error?.message) ||
-            obj.message ||
-            "Codex yürütme hatası.";
-          events.push({ type: "error", message: msg });
-          return events;
-        }
+          if (obj.type === "error" || obj.type === "turn.failed") {
+            const msg =
+              (typeof obj.error === "string" ? obj.error : obj.error?.message) ||
+              obj.message ||
+              "Codex yürütme hatası.";
+            events.push({ type: "error", message: msg });
+            return events;
+          }
 
-        if (typeof obj.delta === "string" && obj.delta) {
-          emittedText += obj.delta;
-          events.push({ type: "delta", text: obj.delta });
-          return events;
-        }
+          if (typeof obj.delta === "string" && obj.delta) {
+            emittedText += obj.delta;
+            events.push({ type: "delta", text: obj.delta });
+            return events;
+          }
 
-        if (
-          (obj.type === "item.completed" || obj.type === "item.updated") &&
-          obj.item &&
-          (obj.item.type === "agent_message" || obj.item.type === "message")
-        ) {
-          const text =
-            typeof obj.item.text === "string" && obj.item.text
-              ? obj.item.text
-              : Array.isArray(obj.item.content)
-                ? obj.item.content
-                    .filter((part) => typeof part?.text === "string")
-                    .map((part) => part.text)
-                    .join("")
-                : "";
-          if (text) {
-            const toEmit =
-              emittedText && text.startsWith(emittedText) ? text.slice(emittedText.length) : text;
-            if (toEmit) {
-              emittedText += toEmit;
-              events.push({ type: "delta", text: toEmit });
+          if (
+            (obj.type === "item.completed" || obj.type === "item.updated") &&
+            obj.item &&
+            (obj.item.type === "agent_message" || obj.item.type === "message")
+          ) {
+            const text =
+              typeof obj.item.text === "string" && obj.item.text
+                ? obj.item.text
+                : Array.isArray(obj.item.content)
+                  ? obj.item.content
+                      .filter((part) => typeof part?.text === "string")
+                      .map((part) => part.text)
+                      .join("")
+                  : "";
+            if (text) {
+              const toEmit =
+                emittedText && text.startsWith(emittedText) ? text.slice(emittedText.length) : text;
+              if (toEmit) {
+                emittedText += toEmit;
+                events.push({ type: "delta", text: toEmit });
+              }
             }
+            return events;
+          }
+
+          // Araç çağrısı, komut yürütme, dosya değişikliği ve düşünme satırlarını canlı CLI etkinliği olarak ilet
+          if (
+            obj.item &&
+            obj.item.type &&
+            obj.item.type !== "agent_message" &&
+            obj.item.type !== "message"
+          ) {
+            const detail =
+              (typeof obj.item.command === "string" && obj.item.command.trim()) ||
+              (typeof obj.item.text === "string" && obj.item.text.trim()) ||
+              (typeof obj.item.aggregated_output === "string" &&
+                obj.item.aggregated_output.trim().slice(0, 200)) ||
+              "";
+            const statusLabel = obj.item.status ? ` (${obj.item.status})` : "";
+            const label = detail
+              ? `[${obj.item.type}${statusLabel}] ${detail.slice(0, 240)}`
+              : `[${obj.item.type}${statusLabel}]`;
+            events.push({ type: "activity", text: label });
           }
           return events;
+        } catch {
+          emittedText += `${rawLine}\n`;
+          return [{ type: "delta", text: `${rawLine}\n` }];
         }
+      };
 
-        // Araç çağrısı, komut yürütme, dosya değişikliği ve düşünme satırlarını canlı CLI etkinliği olarak ilet
-        if (obj.item && obj.item.type && obj.item.type !== "agent_message" && obj.item.type !== "message") {
-          const detail =
-            (typeof obj.item.command === "string" && obj.item.command.trim()) ||
-            (typeof obj.item.text === "string" && obj.item.text.trim()) ||
-            (typeof obj.item.aggregated_output === "string" && obj.item.aggregated_output.trim().slice(0, 200)) ||
-            "";
-          const statusLabel = obj.item.status ? ` (${obj.item.status})` : "";
-          const label = detail
-            ? `[${obj.item.type}${statusLabel}] ${detail.slice(0, 240)}`
-            : `[${obj.item.type}${statusLabel}]`;
-          events.push({ type: "activity", text: label });
+      for await (const ev of spawnStream(binaryPath, args, {
+        cwd: input.workspaceDir,
+        stdinText: input.prompt,
+        signal: input.signal,
+        timeoutMs: input.timeoutMs,
+      })) {
+        if (ev.type === "delta") {
+          yield { type: "raw", stream: "stdout", text: ev.text };
+          lineBuffer += ev.text;
+          const lines = lineBuffer.split(/\r?\n/);
+          lineBuffer = lines.pop() ?? "";
+          for (const line of lines) {
+            for (const parsedEv of parseCodexLine(line)) {
+              if (
+                parsedEv.type === "error" &&
+                sessionId &&
+                !emittedText.trim() &&
+                isStaleResumeError(parsedEv.message)
+              ) {
+                yield { type: "_stale_resume", message: parsedEv.message };
+                return;
+              }
+              yield parsedEv;
+              if (parsedEv.type === "error") {
+                return;
+              }
+            }
+          }
+        } else if (ev.type === "stderr") {
+          if (stderrText.length < 8_000) {
+            stderrText += ev.text;
+          }
+          yield { type: "raw", stream: "stderr", text: ev.text };
+          yield ev;
+        } else if (ev.type === "error") {
+          if (sessionId && !emittedText.trim() && isStaleResumeError(ev.message)) {
+            yield { type: "_stale_resume", message: ev.message };
+            return;
+          }
+          yield ev;
+          return;
+        } else if (ev.type === "done") {
+          if (lineBuffer.trim()) {
+            for (const parsedEv of parseCodexLine(lineBuffer)) {
+              if (
+                parsedEv.type === "error" &&
+                sessionId &&
+                !emittedText.trim() &&
+                isStaleResumeError(parsedEv.message)
+              ) {
+                yield { type: "_stale_resume", message: parsedEv.message };
+                return;
+              }
+              yield parsedEv;
+              if (parsedEv.type === "error") {
+                return;
+              }
+            }
+            lineBuffer = "";
+          }
+          if (!emittedText.trim() && stderrText.trim()) {
+            if (sessionId && isStaleResumeError(stderrText)) {
+              yield { type: "_stale_resume", message: stderrText.trim() };
+              return;
+            }
+            yield { type: "error", message: stderrText.trim() };
+            return;
+          }
+          yield { type: "done", exitCode: ev.exitCode, output: emittedText || ev.output };
         }
-        return events;
-      } catch {
-        emittedText += `${rawLine}\n`;
-        return [{ type: "delta", text: `${rawLine}\n` }];
       }
     };
 
-    for await (const ev of spawnStream(status.binaryPath, args, {
-      cwd: input.workspaceDir,
-      stdinText: input.prompt,
-      signal: input.signal,
-      timeoutMs: input.timeoutMs,
-    })) {
-      if (ev.type === "delta") {
-        yield { type: "raw", stream: "stdout", text: ev.text };
-        lineBuffer += ev.text;
-        const lines = lineBuffer.split(/\r?\n/);
-        lineBuffer = lines.pop() ?? "";
-        for (const line of lines) {
-          for (const parsedEv of parseCodexLine(line)) {
-            yield parsedEv;
-            if (parsedEv.type === "error") {
-              return;
-            }
-          }
-        }
-      } else if (ev.type === "stderr") {
-        if (stderrText.length < 8_000) {
-          stderrText += ev.text;
-        }
-        yield { type: "raw", stream: "stderr", text: ev.text };
-        yield ev;
-      } else if (ev.type === "error") {
-        yield ev;
-        return;
-      } else if (ev.type === "done") {
-        if (lineBuffer.trim()) {
-          for (const parsedEv of parseCodexLine(lineBuffer)) {
-            yield parsedEv;
-            if (parsedEv.type === "error") {
-              return;
-            }
-          }
-          lineBuffer = "";
-        }
-        if (!emittedText.trim() && stderrText.trim()) {
-          yield { type: "error", message: stderrText.trim() };
+    const requestedSession = input.sessionId?.trim() || null;
+    let needsFreshSession = false;
+    for await (const ev of runCodexPass(requestedSession)) {
+      if (ev.type === "_stale_resume") {
+        needsFreshSession = true;
+        yield {
+          type: "activity",
+          text: "[session] Önceki Codex oturumu bulunamadı; taze oturum başlatılıyor...",
+        };
+        break;
+      }
+      yield ev;
+    }
+
+    if (needsFreshSession && !input.signal.aborted) {
+      for await (const ev of runCodexPass(null)) {
+        if (ev.type === "_stale_resume") {
+          yield { type: "error", message: ev.message };
           return;
         }
-        yield { type: "done", exitCode: ev.exitCode, output: emittedText || ev.output };
+        yield ev;
       }
     }
   },
