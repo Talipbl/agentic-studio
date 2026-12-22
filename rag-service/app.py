@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from ingest import collect_chunks
 from store import delete_index, retrieve, write_index
 
-app = FastAPI(title="Multi-Agent-RAG Python sidecar", version="0.1.0")
+app = FastAPI(title="Agentic Studio Python sidecar", version="1.0.0")
 
 _jobs: dict[str, dict[str, Any]] = {}
 _jobs_lock = threading.Lock()
@@ -56,7 +56,7 @@ def _run_ingest(job_id: str, root_path: str, index_id: str) -> None:
 def health() -> dict[str, Any]:
     return {
         "status": "hazir",
-        "service": "multi-agent-rag-python",
+        "service": "agentic-studio-python",
         "engine": "llamaindex-chroma",
         "embedding": "all-MiniLM-L6-v2",
     }

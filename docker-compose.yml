@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: rag-service/Dockerfile
-    container_name: multi-agent-rag-rag
+    container_name: agentic-studio-rag
     restart: unless-stopped
     environment:
       MAR_RAG_HOST: 0.0.0.0
@@ -20,7 +20,7 @@ services:
     build:
       context: .
       dockerfile: server/Dockerfile
-    container_name: multi-agent-rag-server
+    container_name: agentic-studio-server
     restart: unless-stopped
     depends_on:
       rag:
@@ -52,7 +52,7 @@ services:
       dockerfile: Dockerfile
       args:
         VITE_BACKEND_URL: ${VITE_BACKEND_URL:-/api}
-    container_name: multi-agent-rag-frontend
+    container_name: agentic-studio-frontend
     restart: unless-stopped
     depends_on:
       server:
@@ -62,7 +62,7 @@ services:
 
   jaeger:
     image: jaegertracing/jaeger:2
-    container_name: multi-agent-rag-jaeger
+    container_name: agentic-studio-jaeger
     restart: unless-stopped
     ports:
       - "${JAEGER_UI_PORT:-16686}:16686"

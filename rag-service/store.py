@@ -20,7 +20,7 @@ def data_dir() -> Path:
         path = Path(override)
     else:
         appdata = os.environ.get("APPDATA")
-        path = Path(appdata) / "MultiAgentRAG" / "rag-chroma" if appdata else Path.cwd() / ".data" / "rag-chroma"
+        path = Path(appdata) / "AgenticStudio" / "rag-chroma" if appdata else Path.cwd() / ".data" / "rag-chroma"
     path.mkdir(parents=True, exist_ok=True)
     return path
 

@@ -88,7 +88,7 @@ export function initOpenTelemetry(options?: {
   provider = new NodeTracerProvider({
     resource: resourceFromAttributes({
       [ATTR_SERVICE_NAME]: configuredServiceName,
-      [ATTR_SERVICE_VERSION]: "0.1.0",
+      [ATTR_SERVICE_VERSION]: "1.0.0",
     }),
     // Uygulama içi iz deposu, dışa aktarım hedefinden bağımsız olarak çalışır.
     spanProcessors: [createTraceStoreProcessor(), processor],
@@ -133,7 +133,7 @@ export function emitRecordedOtelSpan(input: {
   if (!enabled || !provider) {
     return;
   }
-  const tracer = provider.getTracer(TRACER_NAME, "0.1.0");
+  const tracer = provider.getTracer(TRACER_NAME, "1.0.0");
   const endMs = Date.now();
   const startMs = Math.max(0, endMs - Math.max(0, Math.round(input.latencyMs)));
 
@@ -183,7 +183,7 @@ export async function withOtelSpan<T>(
   if (!enabled || !provider) {
     return fn(null);
   }
-  const tracer = provider.getTracer(TRACER_NAME, "0.1.0");
+  const tracer = provider.getTracer(TRACER_NAME, "1.0.0");
   return tracer.startActiveSpan(name, { kind, attributes }, async (span) => {
     try {
       const result = await fn(span);

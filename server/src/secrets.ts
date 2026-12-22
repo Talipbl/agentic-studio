@@ -4,7 +4,7 @@ import { Entry } from "@napi-rs/keyring";
 
 // Anahtarlar birincil olarak işletim sistemi Kimlik Deposu'nda (Credential Manager) tutulur.
 // Docker / headless Linux gibi keyring olmayan ortamlarda MAR_SECRETS_FILE yedeği kullanılır.
-const SERVICE = "MultiAgentRAG";
+const SERVICE = "AgenticStudio";
 
 function fallbackSecretsPath(): string {
   if (process.env.MAR_SECRETS_FILE?.trim()) {
