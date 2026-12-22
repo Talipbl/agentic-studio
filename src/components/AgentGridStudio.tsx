@@ -3806,6 +3806,21 @@ export function AgentGridStudio({
                 ? modelOptions
                 : modelOptions.filter((option) => !option.providerId.startsWith("cli:"));
               const currentModelKey = activeTask?.orchestratorModelKey ?? "auto";
+              const presetCliTool = activePreset?.preferredCliToolId
+                ? cliTools.find((t) => t.id === activePreset.preferredCliToolId)
+                : undefined;
+              const presetCliWarning =
+                activePreset?.preferredChannel === "cli" &&
+                activePreset.preferredCliToolId &&
+                presetCliTool?.state !== "ready"
+                  ? `${presetCliTool?.name ?? activePreset.preferredCliToolId} hazır değil (${
+                      presetCliTool?.state === "auth_required"
+                        ? "oturum açılmamış"
+                        : presetCliTool
+                          ? "kurulu değil"
+                          : "tanımlı değil"
+                    }); tercih uygulanmıyor.`
+                  : null;
               const effectiveModelKey =
                 currentModelKey === "auto" ||
                 orchestratorModelOptions.some((option) => option.key === currentModelKey)
@@ -3839,6 +3854,15 @@ export function AgentGridStudio({
                   </option>
                 ))}
               </select>
+              {presetCliWarning && (
+                <span
+                  className="preset-cli-warning"
+                  title={presetCliWarning}
+                  style={{ color: "var(--warning)", fontSize: 12, alignSelf: "center", maxWidth: 320 }}
+                >
+                  ⚠ {presetCliWarning}
+                </span>
+              )}
               <select
                 className="studio-select orchestrator-model-select"
                 value={effectiveModelKey}

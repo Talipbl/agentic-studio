@@ -389,6 +389,34 @@ function priorFitness(
   return { bonus: 0.58, note: "Doğrudan model geçidi adayı." };
 }
 
+export type PresetCliStatus = {
+  /** Preset bir CLI aracı tercih ediyor mu? */
+  requested: boolean;
+  /** Tercih edilen CLI aracı hazır (kurulu + oturum açık) mı? */
+  ready: boolean;
+  toolId: string | null;
+  message: string | null;
+};
+
+export function presetCliStatus(
+  inventory: OrchestratorInventory,
+  preset: OrchestratorPreset | null,
+): PresetCliStatus {
+  const toolId = preset?.preferredCliToolId ?? null;
+  if (!preset || preset.preferredChannel !== "cli" || !toolId) {
+    return { requested: false, ready: false, toolId, message: null };
+  }
+  const ready = inventory.readyCliTools.some((t) => t.id === toolId);
+  return {
+    requested: true,
+    ready,
+    toolId,
+    message: ready
+      ? null
+      : `"${preset.name}" preset'i ${toolId} CLI'ını tercih ediyor ancak bu araç hazır değil (kurulu değil veya oturum açılmamış); tercih uygulanamadı.`,
+  };
+}
+
 export function scoreCandidates(
   inventory: OrchestratorInventory,
   domain: TaskDomain,
@@ -399,8 +427,16 @@ export function scoreCandidates(
   );
   const candidates: Candidate[] = [];
 
+  // "Tercih edilen CLI" hazırsa (preset.preferredChannel === "cli"), CLI adayları yalnızca o araçtan üretilir.
+  // Hazır değilse tercih uygulanamaz; plan gerekçesi bunu açıkça belirtir (bkz. presetCliStatus).
+  const preferredCliReady = presetCliStatus(inventory, preset).ready;
+  const cliToolsForPreset =
+    preferredCliReady && preset?.preferredChannel === "cli"
+      ? inventory.readyCliTools.filter((t) => t.id === preset.preferredCliToolId)
+      : inventory.readyCliTools;
+
   if (allowed.has("cli")) {
-    for (const tool of inventory.readyCliTools) {
+    for (const tool of cliToolsForPreset) {
       const cliMode: CliRunMode =
         tool.id === "cursor"
           ? domain === "architecture" || domain === "research"
@@ -1727,6 +1763,7 @@ function planWithHeuristics(
 
   const decidedBy = preset && preset.id !== "builtin-preset-auto" ? "preset" : "manager_auto";
   const relevantProfiles = inventory.profiles.filter((p) => p.domain === domain);
+  const cliStatus = presetCliStatus(inventory, preset);
   const reasoning = [
     `Görev alanı "${DOMAIN_LABELS[domain]}" olarak belirlendi.`,
     decidedBy === "preset"
@@ -1734,10 +1771,11 @@ function planWithHeuristics(
       : relevantProfiles.length > 0
         ? `Yetenek belleğindeki ${relevantProfiles.length} geçmiş profil değerlendirildi.`
         : "Bu alanda henüz geçmiş ölçüm yok; kanal/ajan uygunluğuna göre en güçlü aday seçildi.",
+    cliStatus.message ?? "",
     wantsParallelSubAgents
       ? "Görev paralel alt ajanlara bölündü ve sentez adımı alt ajanları bekleyecek şekilde bağlandı."
       : `Seçilen ana yürütücü: ${primary.label} (skor ${(primary.score * 100).toFixed(0)}%).`,
-  ].join(" ");
+  ].filter(Boolean).join(" ");
 
   return {
     planId: randomUUID(),
