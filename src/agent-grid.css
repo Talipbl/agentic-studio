@@ -64,15 +64,8 @@
   width: 30px;
   height: 30px;
   border-radius: 8px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
-  color: var(--text-primary);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-weight: 700;
-  font-size: 11.5px;
-  letter-spacing: 0.03em;
+  object-fit: cover;
+  display: block;
   flex-shrink: 0;
 }
 

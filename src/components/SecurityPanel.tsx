@@ -262,7 +262,7 @@ export function SecurityPanel() {
           }}
         >
           <div className="small">
-            <strong>MultiAgentRAG v{appInfo.version}</strong> · Kanal: {appInfo.updateChannel} · Node{" "}
+            <strong>Agentic Studio v{appInfo.version}</strong> · Kanal: {appInfo.updateChannel} · Node{" "}
             {appInfo.nodeVersion} · Python RAG: {appInfo.pythonRagAvailable ? "Hazır" : "İsteğe bağlı (kapalı)"}
           </div>
           <div className="small muted">Kurulum paketi: <code>npm run tauri:build</code></div>

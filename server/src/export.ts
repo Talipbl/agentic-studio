@@ -181,7 +181,7 @@ export function buildStudioTaskMarkdown(input: {
   const lines: string[] = [
     `# ${input.title || "Görev Sohbeti"}`,
     "",
-    `- **Tür:** AgentGrid Studio Görev Dışa Aktarımı`,
+    `- **Tür:** Agentic Studio Görev Dışa Aktarımı`,
     `- **Tarih:** ${new Date().toISOString()}`,
     "",
     "## Sohbet",

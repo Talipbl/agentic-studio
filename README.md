@@ -1,4 +1,4 @@
-# Multi-Agent-RAG
+# Agentic Studio
 
 Windows üzerinde çalışan yerel çok ajanlı masaüstü uygulama.
 

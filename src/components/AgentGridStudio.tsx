@@ -3620,12 +3620,30 @@ export function AgentGridStudio({
           >
             ☰
           </button>
-          <div className="studio-logo">AG</div>
+          <img
+            src="/agentic-studio-icon.svg"
+            alt="Agentic Studio"
+            className="studio-logo"
+          />
           <div className="topbar-crumb">
-            <span className="topbar-crumb-title">AgentGrid Studio</span>
+            <span className="topbar-crumb-title">Agentic Studio</span>
             <span className="topbar-crumb-sep">/</span>
             <span className="topbar-crumb-task">
-              {secondaryView ? secondaryView.toUpperCase() : activeTask?.title}
+              {secondaryView
+                ? (
+                    {
+                      memory: "Bellek",
+                      agents: "Ajanlar",
+                      providers: "Sağlayıcılar",
+                      "cli-tools": "CLI",
+                      compare: "Karşılaştır",
+                      workflows: "İş Akışları",
+                      rag: "RAG",
+                      assistant: "Asistan",
+                      security: "Güvenlik",
+                    } as Record<string, string>
+                  )[secondaryView] ?? secondaryView
+                : activeTask?.title}
             </span>
           </div>
         </div>
