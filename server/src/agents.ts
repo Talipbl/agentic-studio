@@ -5,6 +5,7 @@ import { HttpError } from "./providers.ts";
 
 export const TOOL_NAMES = [
   "read_file",
+  "read_image",
   "write_file",
   "search_dir",
   "run_terminal",
@@ -33,6 +34,12 @@ export const AVAILABLE_TOOLS: ToolInfo[] = [
     name: "read_file",
     label: "Dosya oku",
     description: "Çalışma klasöründeki bir dosyanın içeriğini okur.",
+    requiresApproval: false,
+  },
+  {
+    name: "read_image",
+    label: "Görsel oku",
+    description: "Çalışma klasöründeki bir görseli (PNG/JPEG/WEBP/GIF) modele iletir (görme destekli model gerekir).",
     requiresApproval: false,
   },
   {

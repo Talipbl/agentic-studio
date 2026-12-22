@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "./db.ts";
 import { HttpError, fetchWithTimeout, type ProviderRecord } from "./providers.ts";
 import type { ToolDefinition } from "./tools.ts";
+import { listMessageAttachments, type AttachmentView, type ChatImage } from "./attachments.ts";
 
 export type ChatSummary = {
   id: string;
@@ -19,6 +20,7 @@ export type MessageView = {
   content: string;
   model: string | null;
   createdAt: string;
+  attachments: AttachmentView[];
 };
 
 type ChatRow = {
@@ -52,7 +54,7 @@ function toChat(row: ChatRow): ChatSummary {
   };
 }
 
-function toMessage(row: MessageRow): MessageView {
+function toMessage(row: MessageRow, attachments: AttachmentView[] = []): MessageView {
   return {
     id: row.id,
     chatId: row.chat_id,
@@ -60,6 +62,7 @@ function toMessage(row: MessageRow): MessageView {
     content: row.content,
     model: row.model,
     createdAt: row.created_at,
+    attachments,
   };
 }
 
@@ -92,7 +95,7 @@ export function listMessages(db: AppDatabase, chatId: string): MessageView[] {
        FROM messages WHERE chat_id = ? ORDER BY created_at, rowid`,
     )
     .all(chatId) as MessageRow[];
-  return rows.map(toMessage);
+  return rows.map((row) => toMessage(row, listMessageAttachments(db, row.id)));
 }
 
 export function appendMessage(
@@ -143,7 +146,8 @@ export type ToolCallRequest = {
 };
 
 export type ChatTurn =
-  | { role: "system" | "user"; content: string }
+  | { role: "system"; content: string }
+  | { role: "user"; content: string; images?: ChatImage[] }
   | {
       role: "assistant";
       content: string;
@@ -223,6 +227,29 @@ async function fetchWithRetry(
   }
 }
 
+// OpenAI uyumlu API'ler görseli içerik dizisinde (image_url, data: URL) bekler.
+// Görseli olmayan turlar değişmeden kalır; iç alan (images) gönderilmez.
+export function toOpenAiMessages(messages: ChatTurn[]): unknown[] {
+  return messages.map((turn) => {
+    if (turn.role === "user" && turn.images && turn.images.length > 0) {
+      return {
+        role: "user",
+        content: [
+          { type: "text", text: turn.content || "(görsel)" },
+          ...turn.images.map((image) => ({
+            type: "image_url",
+            image_url: { url: `data:${image.mime};base64,${image.base64}` },
+          })),
+        ],
+      };
+    }
+    if (turn.role === "user") {
+      return { role: "user", content: turn.content };
+    }
+    return turn;
+  });
+}
+
 // Sağlayıcıya giden akışı ortak bir dizi olarak üretir: metin parçaları ve araç çağrıları.
 export async function* streamCompletion(
   provider: ProviderRecord,
@@ -236,6 +263,13 @@ export async function* streamCompletion(
 
   if (provider.kind === "ollama") {
     const ollamaMessages = messages.map((turn) => {
+      if (turn.role === "user" && turn.images && turn.images.length > 0) {
+        return {
+          role: "user",
+          content: turn.content,
+          images: turn.images.map((image) => image.base64),
+        };
+      }
       if (turn.role === "assistant" && turn.tool_calls?.length) {
         return {
           role: "assistant",
@@ -323,7 +357,7 @@ export async function* streamCompletion(
   if (provider.apiKey) {
     headers.Authorization = `Bearer ${provider.apiKey}`;
   }
-  const payload: Record<string, unknown> = { model, messages, stream: true };
+  const payload: Record<string, unknown> = { model, messages: toOpenAiMessages(messages), stream: true };
   if (hasTools) {
     payload.tools = tools;
   }

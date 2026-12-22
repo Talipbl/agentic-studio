@@ -23,6 +23,9 @@ import {
   toggleAssistantTodo,
   updateAssistantNote,
   updateRecurringTask,
+  uploadAttachment,
+  ATTACHMENT_ACCEPT,
+  MAX_ATTACHMENT_BYTES,
   type ApprovalRequest,
   type AssistantNote,
   type AssistantRecurringTask,
@@ -50,6 +53,17 @@ type ChatBubble = {
   text: string;
   toolName?: string;
   ok?: boolean;
+  images?: { src: string; name: string }[];
+};
+
+// Sunucudaki görsel doğrulamasıyla aynı sınırlar (server/src/attachments.ts).
+const ALLOWED_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const MAX_IMAGES_PER_MESSAGE = 4;
+
+type PendingImage = {
+  localId: string;
+  file: File;
+  previewUrl: string;
 };
 
 const SCHEDULE_LABELS: Record<RecurringSchedule, string> = {
@@ -149,8 +163,11 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
   const [chatInput, setChatInput] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
   const [pendingApproval, setPendingApproval] = useState<ApprovalRequest | null>(null);
+  const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
+  const [chatDragOver, setChatDragOver] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!selectedModelKey && providerModels.length > 0) {
@@ -382,6 +399,47 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
     setBubbles([]);
     setPendingApproval(null);
     setChatBusy(false);
+    pendingImages.forEach((img) => URL.revokeObjectURL(img.previewUrl));
+    setPendingImages([]);
+  }
+
+  function addImageFiles(files: FileList | File[]) {
+    const candidates = Array.from(files).filter((f) => f.type.startsWith("image/"));
+    if (candidates.length === 0) return;
+
+    const accepted: PendingImage[] = [];
+    for (const file of candidates) {
+      if (!ALLOWED_IMAGE_TYPES.includes(file.type)) {
+        setError(`${file.name}: yalnızca PNG, JPEG, WEBP veya GIF eklenebilir.`);
+        continue;
+      }
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        setError(`${file.name} 8 MB sınırını aşıyor.`);
+        continue;
+      }
+      accepted.push({
+        localId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        previewUrl: URL.createObjectURL(file),
+      });
+    }
+
+    const room = Math.max(0, MAX_IMAGES_PER_MESSAGE - pendingImages.length);
+    if (accepted.length > room) {
+      setError(`Bir mesaja en fazla ${MAX_IMAGES_PER_MESSAGE} görsel eklenebilir.`);
+      accepted.slice(room).forEach((img) => URL.revokeObjectURL(img.previewUrl));
+    }
+    const toAdd = accepted.slice(0, room);
+    if (toAdd.length > 0) {
+      setPendingImages((prev) => [...prev, ...toAdd]);
+    }
+  }
+
+  function removePendingImage(localId: string) {
+    pendingImages
+      .filter((img) => img.localId === localId)
+      .forEach((img) => URL.revokeObjectURL(img.previewUrl));
+    setPendingImages((prev) => prev.filter((img) => img.localId !== localId));
   }
 
   function stopChat() {
@@ -393,7 +451,8 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
   async function handleSendChat(e: React.FormEvent) {
     e.preventDefault();
     const text = chatInput.trim();
-    if (!text || chatBusy) return;
+    const images = pendingImages;
+    if ((!text && images.length === 0) || chatBusy) return;
 
     const chosen = modelOptions.find((m) => m.key === selectedModelKey);
     if (!chosen) {
@@ -405,13 +464,19 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
 
     setError(null);
     setChatInput("");
+    setPendingImages([]);
     setChatBusy(true);
 
     const userBubbleId = `u-${Date.now()}`;
     const assistantBubbleId = `a-${Date.now()}`;
     setBubbles((prev) => [
       ...prev,
-      { id: userBubbleId, role: "user", text },
+      {
+        id: userBubbleId,
+        role: "user",
+        text,
+        images: images.map((img) => ({ src: img.previewUrl, name: img.file.name })),
+      },
       { id: assistantBubbleId, role: "assistant", text: "" },
     ]);
 
@@ -421,6 +486,13 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
         const created = await createChat();
         activeChatId = created.chat.id;
         setChatId(activeChatId);
+      }
+
+      // Görseller önce yüklenir; mesaj gönderildiğinde sunucu bunları mesaja bağlar.
+      const attachmentIds: string[] = [];
+      for (const image of images) {
+        const uploaded = await uploadAttachment(activeChatId, image.file);
+        attachmentIds.push(uploaded.id);
       }
 
       const controller = new AbortController();
@@ -446,7 +518,7 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
       let usedTool = false;
       await sendMessage(
         activeChatId,
-        payload,
+        attachmentIds.length > 0 ? { ...payload, attachmentIds } : payload,
         (event) => {
           if (event.type === "delta") {
             setBubbles((prev) =>
@@ -579,7 +651,21 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
 
       {/* TAB: ASSISTANT CHAT */}
       {tab === "chat" && (
-        <div className="ast-chat-card">
+        <div
+          className={`ast-chat-card${chatDragOver ? " drop-active" : ""}`}
+          onDragOver={(e) => {
+            if (Array.from(e.dataTransfer.types).includes("Files")) {
+              e.preventDefault();
+              setChatDragOver(true);
+            }
+          }}
+          onDragLeave={() => setChatDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setChatDragOver(false);
+            if (!chatBusy) addImageFiles(e.dataTransfer.files);
+          }}
+        >
           <div className="ast-chat-toolbar">
             <div className="ast-model-picker">
               <label className="agent-field-label" htmlFor="ast-model-select">
@@ -636,12 +722,19 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
               bubbles.map((b) => (
                 <div key={b.id} className={`ast-bubble-row role-${b.role}`}>
                   <div className={`ast-bubble role-${b.role}`}>
+                    {b.images && b.images.length > 0 && (
+                      <div className="ast-bubble-images">
+                        {b.images.map((img, index) => (
+                          <img key={`${b.id}-${index}`} src={img.src} alt={img.name} className="ast-bubble-image" />
+                        ))}
+                      </div>
+                    )}
                     {b.role === "tool" ? (
                       <span>
                         <strong>[{b.toolName}]</strong> {b.text}
                       </span>
                     ) : (
-                      b.text || (chatBusy ? "Yanıt üretiliyor…" : "")
+                      b.text || (b.role === "assistant" && chatBusy ? "Yanıt üretiliyor…" : "")
                     )}
                   </div>
                 </div>
@@ -674,12 +767,61 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
             </div>
           )}
 
+          {pendingImages.length > 0 && (
+            <div className="ast-pending-images">
+              {pendingImages.map((img) => (
+                <div key={img.localId} className="ast-pending-chip">
+                  <img src={img.previewUrl} alt={img.file.name} />
+                  <span className="ast-pending-name" title={img.file.name}>
+                    {img.file.name}
+                  </span>
+                  <button
+                    type="button"
+                    className="ast-pending-remove"
+                    aria-label={`${img.file.name} görselini kaldır`}
+                    onClick={() => removePendingImage(img.localId)}
+                    disabled={chatBusy}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
           <form className="ast-chat-composer" onSubmit={(e) => void handleSendChat(e)}>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept={ATTACHMENT_ACCEPT}
+              multiple
+              hidden
+              onChange={(e) => {
+                if (e.target.files) addImageFiles(e.target.files);
+                e.target.value = "";
+              }}
+            />
+            <button
+              type="button"
+              className="studio-btn"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={chatBusy || pendingImages.length >= MAX_IMAGES_PER_MESSAGE}
+              title="PNG, JPEG, WEBP veya GIF ekle (en fazla 4 görsel, görsel başına 8 MB)"
+            >
+              Görsel ekle
+            </button>
             <input
               type="text"
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
-              placeholder="Asistana yazın (not kaydet, yapılacak ekle, hatırla, takvime bak)..."
+              onPaste={(e) => {
+                const files = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith("image/"));
+                if (files.length > 0) {
+                  e.preventDefault();
+                  addImageFiles(files);
+                }
+              }}
+              placeholder="Asistana yazın veya görsel yapıştırın (not kaydet, yapılacak ekle, takvime bak)..."
               disabled={chatBusy}
             />
             {chatBusy ? (
@@ -687,7 +829,11 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
                 ■ Durdur
               </button>
             ) : (
-              <button type="submit" className="studio-btn primary" disabled={!chatInput.trim()}>
+              <button
+                type="submit"
+                className="studio-btn primary"
+                disabled={!chatInput.trim() && pendingImages.length === 0}
+              >
                 Gönder
               </button>
             )}

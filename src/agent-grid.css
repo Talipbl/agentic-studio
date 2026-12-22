@@ -2329,6 +2329,70 @@
   flex: 1;
 }
 
+.ast-chat-card.drop-active {
+  outline: 2px dashed var(--accent);
+  outline-offset: -6px;
+}
+
+.ast-pending-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 16px 0;
+  background: var(--bg-surface);
+}
+
+.ast-pending-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 4px 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  max-width: 220px;
+}
+
+.ast-pending-chip img {
+  width: 36px;
+  height: 36px;
+  object-fit: cover;
+  border-radius: 5px;
+}
+
+.ast-pending-name {
+  font-size: 12px;
+  color: var(--text-secondary, var(--text-primary));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ast-pending-remove {
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 4px;
+}
+
+.ast-bubble-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.ast-bubble-image {
+  max-width: 180px;
+  max-height: 180px;
+  border-radius: 8px;
+  object-fit: contain;
+  background: rgba(0, 0, 0, 0.15);
+}
+
 .ast-form-card {
   background: var(--bg-surface);
   border: 1px solid var(--border);

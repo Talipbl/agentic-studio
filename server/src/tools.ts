@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
-import { dirname, relative, resolve, sep } from "node:path";
+import { basename, dirname, relative, resolve, sep } from "node:path";
 import { listAgents, updateAgent, type ToolName } from "./agents.ts";
 import { createChat } from "./chat.ts";
+import { MAX_ATTACHMENT_BYTES, sniffImageMime, type ChatImage } from "./attachments.ts";
 import {
   completeTodoByIdOrTitle,
   createNote,
@@ -30,6 +31,8 @@ export type ToolDefinition = {
 export type ToolExecutionResult = {
   ok: boolean;
   output: string;
+  // Modele bir sonraki turda görsel olarak iletilecek içerik (yalnızca read_image).
+  images?: ChatImage[];
 };
 
 const IGNORED_DIRS = new Set(["node_modules", ".git", "dist", ".data", "target", "gen"]);
@@ -58,6 +61,21 @@ const TOOL_DEFINITIONS: Record<ToolName, ToolDefinition> = {
         properties: {
           path: { type: "string", description: "Çalışma klasörüne göre dosya yolu (örn. package.json)." },
           maxBytes: { type: "number", description: "Okunacak en fazla bayt sayısı (varsayılan 32768)." },
+        },
+        required: ["path"],
+      },
+    },
+  },
+  read_image: {
+    type: "function",
+    function: {
+      name: "read_image",
+      description:
+        "Çalışma klasöründeki bir görseli (PNG, JPEG, WEBP, GIF) okur ve içeriğini modele iletir. Görme destekli bir model gerektirir.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Çalışma klasörüne göre görsel dosya yolu (örn. docs/diagram.png)." },
         },
         required: ["path"],
       },
@@ -313,6 +331,32 @@ async function runReadFile(args: Record<string, unknown>, workspaceDir: string):
   return {
     ok: true,
     output: truncated ? `${text}\n\n[… dosya ${maxBytes} bayt ile kırpıldı, toplam ${buffer.byteLength} bayt]` : text,
+  };
+}
+
+async function runReadImage(args: Record<string, unknown>, workspaceDir: string): Promise<ToolExecutionResult> {
+  const rawPath = typeof args.path === "string" ? args.path.trim() : "";
+  if (!rawPath) {
+    return { ok: false, output: "path parametresi gereklidir." };
+  }
+  const fullPath = resolveSafePath(workspaceDir, rawPath);
+  const info = await stat(fullPath);
+  if (!info.isFile()) {
+    return { ok: false, output: `Görsel dosyası değil: ${rawPath}` };
+  }
+  if (info.size > MAX_ATTACHMENT_BYTES) {
+    return { ok: false, output: `Görsel çok büyük (en fazla ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB).` };
+  }
+  const buffer = await readFile(fullPath);
+  const mime = sniffImageMime(buffer);
+  if (!mime) {
+    return { ok: false, output: "Dosya desteklenen bir görsel değil (PNG, JPEG, WEBP veya GIF bekleniyor)." };
+  }
+  const fileName = basename(fullPath);
+  return {
+    ok: true,
+    output: `Görsel okundu: ${rawPath} (${mime}, ${buffer.byteLength} bayt). İçeriği modele iletildi.`,
+    images: [{ mime, base64: buffer.toString("base64"), fileName }],
   };
 }
 
@@ -627,6 +671,8 @@ export async function executeTool(
     switch (name) {
       case "read_file":
         return await runReadFile(args, workspaceDir);
+      case "read_image":
+        return await runReadImage(args, workspaceDir);
       case "write_file": {
         const started = Date.now();
         const mode = db ? getSandboxMode(db) : "workspace";

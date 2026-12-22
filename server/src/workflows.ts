@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "./db.ts";
 import { getAgent, type ToolName } from "./agents.ts";
+import type { ChatImage } from "./attachments.ts";
 import { streamCompletion, type ChatTurn } from "./chat.ts";
 import { getAdapter, parseCliProviderId, runCliText } from "./cli-adapters/registry.ts";
 import { HttpError, getProviderRecord, listProviders } from "./providers.ts";
@@ -376,10 +377,11 @@ export async function executeStepTarget(
       })),
     });
 
+    const pendingToolImages: ChatImage[] = [];
     for (const tc of toolCalls) {
       await sessionOptions?.onActivity?.(`tool:${tc.name}`);
       const allowed = safeTools.includes(tc.name as ToolName);
-      let res: { ok: boolean; output: string };
+      let res: { ok: boolean; output: string; images?: ChatImage[] };
       const extraHookContexts: string[] = [];
       if (!allowed) {
         res = { ok: false, output: `Akış adımında "${tc.name}" aracı otomatik çalıştırılamaz.` };
@@ -408,12 +410,23 @@ export async function executeStepTarget(
         name: tc.name,
         content: res.output,
       });
+      if (res.images && res.images.length > 0) {
+        pendingToolImages.push(...res.images);
+      }
       if (extraHookContexts.length > 0) {
         history.push({
           role: "system",
           content: `[Hook bağlamı]\n${extraHookContexts.join("\n\n")}`,
         });
       }
+    }
+    // Görseller araç yanıtları bittikten sonra kullanıcı turu olarak eklenir (sağlayıcı sırası korunur).
+    if (pendingToolImages.length > 0) {
+      history.push({
+        role: "user",
+        content: "[Araç tarafından okunan görsel(ler)]",
+        images: pendingToolImages,
+      });
     }
   }
 

@@ -41,6 +41,16 @@ export type ChatSummary = {
   updatedAt: string;
 };
 
+export type AttachmentView = {
+  id: string;
+  chatId: string;
+  messageId: string | null;
+  fileName: string;
+  mime: string;
+  bytes: number;
+  createdAt: string;
+};
+
 export type Message = {
   id: string;
   chatId: string;
@@ -48,7 +58,33 @@ export type Message = {
   content: string;
   model: string | null;
   createdAt: string;
+  attachments?: AttachmentView[];
 };
+
+export const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+export const ATTACHMENT_ACCEPT = "image/png,image/jpeg,image/webp,image/gif";
+
+export function attachmentUrl(id: string): string {
+  return `${BACKEND_URL}/attachments/${encodeURIComponent(id)}`;
+}
+
+// Dosyayı base64 olarak okur (data: öneki olmadan) ve sunucuya yükler.
+export async function uploadAttachment(chatId: string, file: File): Promise<AttachmentView> {
+  const dataBase64 = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Görsel okunamadı."));
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      resolve(result.slice(result.indexOf(",") + 1));
+    };
+    reader.readAsDataURL(file);
+  });
+  const data = await request<{ attachment: AttachmentView }>("/attachments", {
+    method: "POST",
+    body: JSON.stringify({ chatId, fileName: file.name, dataBase64 }),
+  });
+  return data.attachment;
+}
 
 export type OllamaStatus = {
   reachable: boolean;
@@ -384,6 +420,7 @@ export async function sendMessage(
     cliToolId?: string | null;
     cliModel?: string | null;
     workspaceDir?: string;
+    attachmentIds?: string[];
   },
   onEvent: (event: StreamEvent) => void,
   signal?: AbortSignal,

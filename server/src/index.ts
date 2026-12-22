@@ -37,7 +37,15 @@ import {
   updateAgent,
   type ToolName,
 } from "./agents.ts";
-import { executeTool, getToolDefinitions, isRiskyTool } from "./tools.ts";
+import { executeTool, getToolDefinitions, isRiskyTool, type ToolExecutionResult } from "./tools.ts";
+import {
+  assertLinkableAttachments,
+  linkAttachmentsToMessage,
+  loadAttachmentData,
+  loadChatImages,
+  saveImageAttachment,
+  type ChatImage,
+} from "./attachments.ts";
 import {
   compileSingleHook,
   dispatchHook,
@@ -2159,9 +2167,45 @@ type SendBody = {
   workspaceDir?: unknown;
   ragEnabled?: unknown;
   ragIndexId?: unknown;
+  attachmentIds?: unknown;
 };
 
 const MAX_TOOL_ROUNDS = 8;
+// Geçmişteki görseller her turda yeniden gönderilmez; yalnızca son N görselli mesajın görselleri tutulur.
+const MAX_HISTORY_IMAGE_MESSAGES = 3;
+
+app.post("/attachments", async (c) => {
+  const body = await c.req
+    .json<{ chatId?: unknown; fileName?: unknown; dataBase64?: unknown }>()
+    .catch(() => null);
+  const chatId = typeof body?.chatId === "string" ? body.chatId.trim() : "";
+  const dataBase64 = typeof body?.dataBase64 === "string" ? body.dataBase64 : "";
+  if (!chatId) {
+    throw new HttpError(400, "Sohbet kimliği (chatId) gereklidir.");
+  }
+  if (!dataBase64) {
+    throw new HttpError(400, "Görsel verisi gereklidir.");
+  }
+  const attachment = saveImageAttachment(db, {
+    chatId,
+    fileName: typeof body?.fileName === "string" ? body.fileName : "gorsel",
+    dataBase64,
+  });
+  return c.json({ attachment });
+});
+
+app.get("/attachments/:id", (c) => {
+  const found = loadAttachmentData(db, c.req.param("id"));
+  if (!found) {
+    return notFound(c, "Görsel bulunamadı.");
+  }
+  return new Response(new Uint8Array(found.data), {
+    headers: {
+      "Content-Type": found.mime,
+      "Cache-Control": "private, max-age=3600",
+    },
+  });
+});
 
 app.post("/chats/:id/messages", async (c) => {
   const chatId = c.req.param("id");
@@ -2175,10 +2219,19 @@ app.post("/chats/:id/messages", async (c) => {
     typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
       ? body.workspaceDir.trim()
       : resolveSafeFallbackWorkspaceDir();
+  const requestedAttachmentIds = Array.isArray(body?.attachmentIds)
+    ? body.attachmentIds.filter((id): id is string => typeof id === "string" && id.trim() !== "").map((id) => id.trim())
+    : [];
 
-  if (!content) {
+  if (!content && requestedAttachmentIds.length === 0) {
     throw new HttpError(400, "Mesaj boş olamaz.");
   }
+  // Mesaj kaydedilmeden önce görsel bağlantıları doğrulanır (yarım kayıt oluşmasın).
+  const attachmentIds = assertLinkableAttachments(db, chatId, requestedAttachmentIds);
+  const attachmentNames = attachmentIds
+    .map((id) => loadAttachmentData(db, id)?.fileName)
+    .filter((name): name is string => Boolean(name));
+  const titleSource = content || "Görsel sorusu";
 
   const requestedAgentId =
     typeof body?.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : null;
@@ -2216,8 +2269,9 @@ app.post("/chats/:id/messages", async (c) => {
     const isPersonalAssistant = cliAgent?.id === "builtin-asistan";
 
     const label = cliModel ? `${adapter.name} · ${cliModel}` : `${adapter.name} (oturumlu)`;
-    appendMessage(db, chatId, "user", effectiveContent, null);
-    touchChat(db, chatId, null, label, effectiveContent, cliAgent?.id ?? null);
+    const userMessage = appendMessage(db, chatId, "user", effectiveContent, null);
+    linkAttachmentsToMessage(db, userMessage.id, attachmentIds);
+    touchChat(db, chatId, null, label, titleSource, cliAgent?.id ?? null);
 
     const ragFields = readRagFields(body);
     const grounding = await buildGroundingContext(db, {
@@ -2239,6 +2293,11 @@ app.post("/chats/:id/messages", async (c) => {
     }
     if (grounding.text) {
       promptParts.push(grounding.text);
+    }
+    if (attachmentNames.length > 0) {
+      promptParts.push(
+        `[Kullanıcı görsel ekledi: ${attachmentNames.join(", ")}. Oturumlu CLI araçları görseli doğrudan okuyamaz; görsel içeriği gerekiyorsa bir model sağlayıcısı seçin.]`,
+      );
     }
     const priorMessages = listMessages(db, chatId).slice(-12, -1);
     if (priorMessages.length > 0) {
@@ -2360,8 +2419,9 @@ app.post("/chats/:id/messages", async (c) => {
     throw new HttpError(400, "Seçilen sağlayıcı bulunamadı.");
   }
 
-  appendMessage(db, chatId, "user", effectiveContent, null);
-  touchChat(db, chatId, providerId, model, effectiveContent, agent?.id ?? null);
+  const userMessage = appendMessage(db, chatId, "user", effectiveContent, null);
+  linkAttachmentsToMessage(db, userMessage.id, attachmentIds);
+  touchChat(db, chatId, providerId, model, titleSource, agent?.id ?? null);
 
   const ragFields = readRagFields(body);
   const grounding = await buildGroundingContext(db, {
@@ -2381,8 +2441,33 @@ app.post("/chats/:id/messages", async (c) => {
   if (grounding.text) {
     history.push({ role: "system", content: grounding.text });
   }
-  for (const message of listMessages(db, chatId)) {
-    history.push({ role: message.role, content: message.content });
+  const allMessages = listMessages(db, chatId);
+  const imageMessageIds = new Set(
+    allMessages
+      .filter((message) => message.attachments.length > 0)
+      .slice(-MAX_HISTORY_IMAGE_MESSAGES)
+      .map((message) => message.id),
+  );
+  for (const message of allMessages) {
+    if (message.attachments.length === 0) {
+      history.push({ role: message.role, content: message.content });
+      continue;
+    }
+    const names = message.attachments.map((a) => a.fileName).join(", ");
+    if (message.role === "user" && imageMessageIds.has(message.id)) {
+      history.push({
+        role: "user",
+        content: message.content || "(görsel)",
+        images: loadChatImages(db, message.attachments.map((a) => a.id)),
+      });
+    } else {
+      // Eski görseller yeniden gönderilmez; yalnızca adları metinde kalır.
+      const note = `[Önceki görsel: ${names}]`;
+      history.push({
+        role: message.role,
+        content: message.content ? `${message.content}\n${note}` : note,
+      });
+    }
   }
 
   const allowedTools = new Set<ToolName>(agent?.tools ?? []);
@@ -2454,6 +2539,7 @@ app.post("/chats/:id/messages", async (c) => {
           })),
         });
 
+        const pendingToolImages: ChatImage[] = [];
         for (const tc of toolCalls) {
           const hookCtx = {
             workspaceDir,
@@ -2462,7 +2548,7 @@ app.post("/chats/:id/messages", async (c) => {
             signal: c.req.raw.signal,
           };
 
-          let result: { ok: boolean; output: string };
+          let result: ToolExecutionResult;
           let effectiveArgs = tc.args;
           const extraHookContexts: string[] = [];
 
@@ -2554,12 +2640,23 @@ app.post("/chats/:id/messages", async (c) => {
             name: tc.name,
             content: result.output,
           });
+          if (result.images && result.images.length > 0) {
+            pendingToolImages.push(...result.images);
+          }
           if (extraHookContexts.length > 0) {
             history.push({
               role: "system",
               content: `[Hook bağlamı]\n${extraHookContexts.join("\n\n")}`,
             });
           }
+        }
+        // Görseller tüm araç yanıtlarından sonra kullanıcı turu olarak eklenir (sağlayıcı sırası korunur).
+        if (pendingToolImages.length > 0) {
+          history.push({
+            role: "user",
+            content: "[Araç tarafından okunan görsel(ler)]",
+            images: pendingToolImages,
+          });
         }
       }
 

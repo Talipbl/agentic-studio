@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "build:all": "npm run build && npx tsc --noEmit -p server",
-    "test:server": "tsx --test server/src/graphs/*.test.ts server/src/hooks/*.test.ts server/src/otel-trace-store.test.ts",
+    "test:server": "tsx --test server/src/graphs/*.test.ts server/src/hooks/*.test.ts server/src/otel-trace-store.test.ts server/src/vision.test.ts",
     "preview": "vite preview",
     "server": "tsx server/src/index.ts",
     "rag": "rag-service\\.venv\\Scripts\\python.exe rag-service/run.py",
