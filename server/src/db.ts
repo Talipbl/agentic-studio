@@ -498,6 +498,46 @@ CREATE TABLE IF NOT EXISTS pending_approvals (
 );
 
 CREATE INDEX IF NOT EXISTS pending_approvals_status_exp ON pending_approvals(status, expires_at);
+
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'queued',
+  priority INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  run_after TEXT NOT NULL DEFAULT (datetime('now')),
+  locked_at TEXT,
+  started_at TEXT,
+  finished_at TEXT,
+  result_json TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(status, run_after, priority DESC, created_at);
+
+CREATE TABLE IF NOT EXISTS role_inbox_items (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  priority TEXT NOT NULL DEFAULT 'normal',
+  source_type TEXT NOT NULL DEFAULT 'manual',
+  source_id TEXT,
+  workflow_id TEXT,
+  job_id TEXT,
+  output TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  completed_at TEXT,
+  FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_role_inbox_agent ON role_inbox_items(agent_id, status, created_at DESC);
 `;
 
 export function resolveDatabasePath(): string {
@@ -570,6 +610,19 @@ function migrateStudioSessionWorkspaceDir(db: AppDatabase): void {
   }
 }
 
+function migrateRecurringTaskTargets(db: AppDatabase): void {
+  const cols = db.prepare("PRAGMA table_info(assistant_recurring_tasks)").all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === "target_type")) {
+    db.exec("ALTER TABLE assistant_recurring_tasks ADD COLUMN target_type TEXT NOT NULL DEFAULT 'notification';");
+  }
+  if (!cols.some((c) => c.name === "target_agent_id")) {
+    db.exec("ALTER TABLE assistant_recurring_tasks ADD COLUMN target_agent_id TEXT;");
+  }
+  if (!cols.some((c) => c.name === "target_workflow_id")) {
+    db.exec("ALTER TABLE assistant_recurring_tasks ADD COLUMN target_workflow_id TEXT;");
+  }
+}
+
 export function openDatabase(dbPath = resolveDatabasePath()): AppDatabase {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
@@ -579,10 +632,11 @@ export function openDatabase(dbPath = resolveDatabasePath()): AppDatabase {
   db.exec(SCHEMA);
   migrateDropProviderForeignKeys(db);
   migrateStudioSessionWorkspaceDir(db);
+  migrateRecurringTaskTargets(db);
   db.prepare(
     `INSERT INTO settings (key, value) VALUES (?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
-  ).run("schema_version", "14");
+  ).run("schema_version", "15");
   return db;
 }
 

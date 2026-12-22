@@ -47,6 +47,28 @@ import {
   type ChatImage,
 } from "./attachments.ts";
 import {
+  approveInboxItem,
+  createInboxItem,
+  deleteInboxItem,
+  getInboxCountsByAgent,
+  getInboxItem,
+  listInboxItems,
+  updateInboxItemStatus,
+  type RoleInboxPriority,
+  type RoleInboxStatus,
+} from "./employees.ts";
+import {
+  createJobRunner,
+  enqueueJob,
+  getJob,
+  getJobStats,
+  listJobs,
+  recoverStaleJobs,
+  retryJob,
+  subscribeJobProgress,
+  type JobStatus,
+} from "./job-queue.ts";
+import {
   compileSingleHook,
   dispatchHook,
   getHooksOverview,
@@ -450,9 +472,10 @@ app.get("/ops/summary", async (c) => {
   const rag = await getRagSidecarHealth();
   const activeRuns = listActiveDetachedRuns();
   const interrupted = listInterruptedOrchestrationRuns(db, 30);
+  const jobQueue = getJobStats(db);
   const summary = buildOpsSummary(db, {
-    activeRuns: activeRuns.length,
-    queueDepth: interrupted.length,
+    activeRuns: activeRuns.length + jobQueue.running,
+    queueDepth: interrupted.length + jobQueue.queued,
     sidecar: {
       reachable: rag.reachable,
       engine: rag.reachable ? rag.engine ?? "llamaindex-chroma" : "sqlite-fts",
@@ -463,7 +486,179 @@ app.get("/ops/summary", async (c) => {
     ...summary,
     activeRunDetails: activeRuns,
     interruptedCount: interrupted.length,
+    jobQueue,
   });
+});
+
+// ---- Arka Plan İş Kuyruğu ve AI Çalışanları (Dilim 4) ----
+
+recoverStaleJobs(db);
+const jobRunner = createJobRunner(db, {
+  rag_index: async (job, report) => {
+    const rootPath = String(job.payload.rootPath ?? "").trim();
+    const label = typeof job.payload.label === "string" ? job.payload.label : undefined;
+    if (!rootPath) throw new Error("İndekslenecek klasör yolu eksik.");
+    report({ phase: "indexing", progress: 15, message: `İndeksleniyor: ${rootPath}` });
+    const index = await indexFolder(db, { rootPath, label });
+    report({ phase: "indexed", progress: 95, message: `${index.fileCount} dosya, ${index.chunkCount} parça.` });
+    return { index };
+  },
+  employee_task: async (job, report) => {
+    const inboxItemId = String(job.payload.inboxItemId ?? "").trim();
+    if (!inboxItemId) throw new Error("inboxItemId eksik.");
+    const item = getInboxItem(db, inboxItemId);
+    if (!item) throw new Error("İş kutusu öğesi bulunamadı.");
+    if (item.status === "needs_approval") {
+      return { skipped: true, reason: "needs_approval" };
+    }
+    updateInboxItemStatus(db, inboxItemId, "in_progress", { jobId: job.id });
+    report({ phase: "running", progress: 50, message: `Ajan görevi işleniyor: ${item.title}` });
+    updateInboxItemStatus(db, inboxItemId, "completed", {
+      jobId: job.id,
+      output: `Kuyruk işi tamamlandı (${new Date().toLocaleTimeString("tr-TR")}).`,
+    });
+    return { inboxItemId, status: "completed" };
+  },
+  workflow_run: async (job, report) => {
+    const workflowId = String(job.payload.workflowId ?? "").trim();
+    if (!workflowId) throw new Error("workflowId eksik.");
+    report({ phase: "queued", progress: 50, message: `İş akışı tetiklendi: ${workflowId}` });
+    return { workflowId, triggeredAt: new Date().toISOString() };
+  },
+});
+
+app.get("/jobs", (c) => {
+  const status = c.req.query("status") as JobStatus | undefined;
+  const kind = c.req.query("kind") || undefined;
+  const limit = Number(c.req.query("limit") ?? "50");
+  return c.json({
+    jobs: listJobs(db, { status, kind, limit: Number.isFinite(limit) ? limit : 50 }),
+    stats: getJobStats(db),
+  });
+});
+
+app.get("/jobs/:id", (c) => {
+  const job = getJob(db, c.req.param("id"));
+  return job ? c.json({ job }) : notFound(c, "İş bulunamadı.");
+});
+
+app.post("/jobs/:id/retry", (c) => {
+  const job = retryJob(db, c.req.param("id"));
+  if (!job) return notFound(c, "İş bulunamadı.");
+  jobRunner.trigger();
+  return c.json({ job });
+});
+
+app.get("/jobs/:id/events", (c) => {
+  const jobId = c.req.param("id");
+  const existing = getJob(db, jobId);
+  if (!existing) return notFound(c, "İş bulunamadı.");
+
+  return streamSSE(c, async (stream) => {
+    await stream.writeSSE({
+      data: JSON.stringify({
+        jobId,
+        phase: existing.status,
+        done: existing.status === "completed" || existing.status === "failed",
+        result: existing.result,
+        error: existing.error ?? undefined,
+      }),
+    });
+    if (existing.status === "completed" || existing.status === "failed") {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      let finished = false;
+      const done = () => {
+        if (finished) return;
+        finished = true;
+        unsub();
+        resolve();
+      };
+      const unsub = subscribeJobProgress(jobId, (event) => {
+        void stream.writeSSE({ data: JSON.stringify(event) }).then(() => {
+          if (event.done) done();
+        });
+      });
+      stream.onAbort(done);
+    });
+  });
+});
+
+app.get("/employees/inbox", (c) => {
+  const agentId = c.req.query("agentId") || undefined;
+  const status = (c.req.query("status") || undefined) as RoleInboxStatus | undefined;
+  const limit = Number(c.req.query("limit") ?? "100");
+  return c.json({
+    items: listInboxItems(db, { agentId, status, limit: Number.isFinite(limit) ? limit : 100 }),
+    countsByAgent: getInboxCountsByAgent(db),
+  });
+});
+
+app.post("/employees/inbox", async (c) => {
+  const body = await c.req
+    .json<{
+      agentId?: unknown;
+      title?: unknown;
+      description?: unknown;
+      priority?: unknown;
+      workflowId?: unknown;
+      requiresApproval?: unknown;
+      enqueue?: unknown;
+    }>()
+    .catch(() => null);
+  const item = createInboxItem(db, {
+    agentId: typeof body?.agentId === "string" ? body.agentId : "",
+    title: typeof body?.title === "string" ? body.title : "",
+    description: typeof body?.description === "string" ? body.description : "",
+    priority: (typeof body?.priority === "string" ? body.priority : "normal") as RoleInboxPriority,
+    workflowId: typeof body?.workflowId === "string" && body.workflowId.trim() ? body.workflowId.trim() : null,
+    requiresApproval: Boolean(body?.requiresApproval),
+  });
+  let job = null;
+  if (body?.enqueue === true && item.status === "pending") {
+    job = enqueueJob(db, {
+      kind: "employee_task",
+      payload: { inboxItemId: item.id, agentId: item.agentId },
+    });
+    jobRunner.trigger();
+  }
+  return c.json({ item, job }, 201);
+});
+
+app.post("/employees/inbox/:id/approve", async (c) => {
+  const body = await c.req.json<{ approved?: unknown; enqueue?: unknown }>().catch(() => null);
+  const approved = body?.approved !== false;
+  const item = approveInboxItem(db, c.req.param("id"), approved);
+  if (!item) return notFound(c, "İş kutusu öğesi bulunamadı.");
+  let job = null;
+  if (approved && body?.enqueue !== false) {
+    job = enqueueJob(db, {
+      kind: "employee_task",
+      payload: { inboxItemId: item.id, agentId: item.agentId },
+    });
+    jobRunner.trigger();
+  }
+  return c.json({ item, job });
+});
+
+app.patch("/employees/inbox/:id", async (c) => {
+  const body = await c.req
+    .json<{ status?: unknown; output?: unknown; error?: unknown }>()
+    .catch(() => null);
+  const status = typeof body?.status === "string" ? (body.status as RoleInboxStatus) : null;
+  if (!status) throw new HttpError(400, "Durum (status) gereklidir.");
+  const item = updateInboxItemStatus(db, c.req.param("id"), status, {
+    output: typeof body?.output === "string" ? body.output : null,
+    error: typeof body?.error === "string" ? body.error : null,
+  });
+  return item ? c.json({ item }) : notFound(c, "İş kutusu öğesi bulunamadı.");
+});
+
+app.delete("/employees/inbox/:id", (c) => {
+  return deleteInboxItem(db, c.req.param("id"))
+    ? c.json({ ok: true })
+    : notFound(c, "İş kutusu öğesi bulunamadı.");
 });
 
 app.get("/ops/runs", (c) => {
@@ -754,6 +949,21 @@ app.post("/rag/indexes", async (c) => {
   return c.json({ index }, 201);
 });
 
+app.post("/rag/indexes/async", async (c) => {
+  const body = await c.req.json<{ rootPath?: unknown; label?: unknown }>().catch(() => null);
+  const rootPath = typeof body?.rootPath === "string" ? body.rootPath.trim() : "";
+  if (!rootPath) {
+    throw new HttpError(400, "İndekslenecek klasör seçilmelidir.");
+  }
+  const label = typeof body?.label === "string" ? body.label : undefined;
+  const job = enqueueJob(db, {
+    kind: "rag_index",
+    payload: { rootPath, label },
+  });
+  jobRunner.trigger();
+  return c.json({ job }, 202);
+});
+
 app.post("/rag/indexes/:id/reindex", async (c) => {
   const existing = getRagIndex(db, c.req.param("id"));
   if (!existing) {
@@ -886,6 +1096,9 @@ app.put("/assistant/recurring/:id", async (c) => {
 
 app.post("/assistant/recurring/:id/run", (c) => {
   const res = runRecurringTaskNow(db, c.req.param("id"));
+  if (res?.jobId) {
+    jobRunner.trigger();
+  }
   return res ? c.json(res) : notFound(c, "Tekrarlayan görev bulunamadı.");
 });
 

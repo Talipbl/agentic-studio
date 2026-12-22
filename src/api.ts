@@ -1944,3 +1944,87 @@ export function resumeInterruptedRun(
     body: JSON.stringify({ approved }),
   });
 }
+
+export type RoleInboxStatus =
+  | "pending"
+  | "in_progress"
+  | "needs_approval"
+  | "completed"
+  | "rejected"
+  | "failed";
+
+export type RoleInboxItem = {
+  id: string;
+  agentId: string;
+  agentName: string | null;
+  title: string;
+  description: string;
+  status: RoleInboxStatus;
+  priority: "low" | "normal" | "high";
+  sourceType: string;
+  sourceId: string | null;
+  workflowId: string | null;
+  jobId: string | null;
+  output: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+};
+
+export type RoleInboxCounts = Record<
+  string,
+  { pending: number; needsApproval: number; inProgress: number; total: number }
+>;
+
+export function fetchEmployeeInbox(params?: {
+  agentId?: string;
+  status?: RoleInboxStatus;
+}): Promise<{ items: RoleInboxItem[]; countsByAgent: RoleInboxCounts }> {
+  const q = new URLSearchParams();
+  if (params?.agentId) q.set("agentId", params.agentId);
+  if (params?.status) q.set("status", params.status);
+  const qs = q.toString();
+  return request(`/employees/inbox${qs ? `?${qs}` : ""}`);
+}
+
+export function createEmployeeInboxItem(payload: {
+  agentId: string;
+  title: string;
+  description?: string;
+  priority?: "low" | "normal" | "high";
+  requiresApproval?: boolean;
+  enqueue?: boolean;
+}): Promise<{ item: RoleInboxItem; job: unknown }> {
+  return request("/employees/inbox", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function approveEmployeeInboxItem(
+  id: string,
+  approved: boolean,
+): Promise<{ item: RoleInboxItem; job: unknown }> {
+  return request(`/employees/inbox/${encodeURIComponent(id)}/approve`, {
+    method: "POST",
+    body: JSON.stringify({ approved }),
+  });
+}
+
+export function updateEmployeeInboxStatus(
+  id: string,
+  status: RoleInboxStatus,
+  output?: string,
+): Promise<{ item: RoleInboxItem }> {
+  return request(`/employees/inbox/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ status, output }),
+  });
+}
+
+export function deleteEmployeeInboxItem(id: string): Promise<{ ok: boolean }> {
+  return request(`/employees/inbox/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}

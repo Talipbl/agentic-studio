@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { AppDatabase } from "./db.ts";
+import { createInboxItem } from "./employees.ts";
+import { enqueueJob } from "./job-queue.ts";
 import { createNotification } from "./notifications.ts";
 import { HttpError } from "./providers.ts";
 import { recordMemoryItem } from "./rag.ts";
@@ -36,6 +38,8 @@ export type AssistantTodo = {
 
 export type RecurringSchedule = "daily" | "weekdays" | "weekly" | "monthly";
 
+export type RecurringTargetType = "notification" | "role_inbox" | "workflow";
+
 export type AssistantRecurringTask = {
   id: string;
   title: string;
@@ -43,6 +47,9 @@ export type AssistantRecurringTask = {
   schedule: RecurringSchedule;
   timeOfDay: string;
   enabled: boolean;
+  targetType: RecurringTargetType;
+  targetAgentId: string | null;
+  targetWorkflowId: string | null;
   lastRunAt: string | null;
   nextRunAt: string | null;
   createdAt: string;
@@ -108,6 +115,9 @@ type RecurringRow = {
   schedule: string;
   time_of_day: string;
   enabled: number;
+  target_type: string | null;
+  target_agent_id: string | null;
+  target_workflow_id: string | null;
   last_run_at: string | null;
   next_run_at: string | null;
   created_at: string;
@@ -536,6 +546,11 @@ export function computeNextRunAt(
   return candidate.toISOString();
 }
 
+function normalizeTargetType(raw: unknown): RecurringTargetType {
+  if (raw === "role_inbox" || raw === "workflow") return raw;
+  return "notification";
+}
+
 function toRecurring(row: RecurringRow): AssistantRecurringTask {
   return {
     id: row.id,
@@ -544,6 +559,9 @@ function toRecurring(row: RecurringRow): AssistantRecurringTask {
     schedule: normalizeSchedule(row.schedule),
     timeOfDay: row.time_of_day,
     enabled: row.enabled === 1,
+    targetType: normalizeTargetType(row.target_type),
+    targetAgentId: row.target_agent_id ?? null,
+    targetWorkflowId: row.target_workflow_id ?? null,
     lastRunAt: row.last_run_at,
     nextRunAt: row.next_run_at,
     createdAt: row.created_at,
@@ -551,10 +569,13 @@ function toRecurring(row: RecurringRow): AssistantRecurringTask {
   };
 }
 
+const RECURRING_COLUMNS =
+  "id, title, description, schedule, time_of_day, enabled, target_type, target_agent_id, target_workflow_id, last_run_at, next_run_at, created_at, updated_at";
+
 export function listRecurringTasks(db: AppDatabase): AssistantRecurringTask[] {
   const rows = db
     .prepare(
-      `SELECT id, title, description, schedule, time_of_day, enabled, last_run_at, next_run_at, created_at, updated_at
+      `SELECT ${RECURRING_COLUMNS}
        FROM assistant_recurring_tasks
        ORDER BY enabled DESC, COALESCE(next_run_at, '9999-12-31') ASC`,
     )
@@ -565,7 +586,7 @@ export function listRecurringTasks(db: AppDatabase): AssistantRecurringTask[] {
 export function getRecurringTask(db: AppDatabase, id: string): AssistantRecurringTask | null {
   const row = db
     .prepare(
-      `SELECT id, title, description, schedule, time_of_day, enabled, last_run_at, next_run_at, created_at, updated_at
+      `SELECT ${RECURRING_COLUMNS}
        FROM assistant_recurring_tasks WHERE id = ?`,
     )
     .get(id) as RecurringRow | undefined;
@@ -580,6 +601,9 @@ export function createRecurringTask(
     schedule?: unknown;
     timeOfDay?: unknown;
     enabled?: unknown;
+    targetType?: unknown;
+    targetAgentId?: unknown;
+    targetWorkflowId?: unknown;
   },
 ): AssistantRecurringTask {
   const title = typeof input.title === "string" ? input.title.trim() : "";
@@ -590,13 +614,21 @@ export function createRecurringTask(
   const schedule = normalizeSchedule(input.schedule);
   const timeOfDay = normalizeTimeOfDay(input.timeOfDay);
   const enabled = input.enabled === false ? 0 : 1;
+  const targetType = normalizeTargetType(input.targetType);
+  const targetAgentId =
+    typeof input.targetAgentId === "string" && input.targetAgentId.trim() ? input.targetAgentId.trim() : null;
+  const targetWorkflowId =
+    typeof input.targetWorkflowId === "string" && input.targetWorkflowId.trim()
+      ? input.targetWorkflowId.trim()
+      : null;
   const nextRunAt = computeNextRunAt(schedule, timeOfDay);
   const id = randomUUID();
 
   db.prepare(
-    `INSERT INTO assistant_recurring_tasks (id, title, description, schedule, time_of_day, enabled, next_run_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-  ).run(id, title, description, schedule, timeOfDay, enabled, nextRunAt);
+    `INSERT INTO assistant_recurring_tasks
+       (id, title, description, schedule, time_of_day, enabled, target_type, target_agent_id, target_workflow_id, next_run_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(id, title, description, schedule, timeOfDay, enabled, targetType, targetAgentId, targetWorkflowId, nextRunAt);
 
   return getRecurringTask(db, id)!;
 }
@@ -610,6 +642,9 @@ export function updateRecurringTask(
     schedule?: unknown;
     timeOfDay?: unknown;
     enabled?: unknown;
+    targetType?: unknown;
+    targetAgentId?: unknown;
+    targetWorkflowId?: unknown;
   },
 ): AssistantRecurringTask | null {
   const existing = getRecurringTask(db, id);
@@ -623,13 +658,39 @@ export function updateRecurringTask(
   const timeOfDay =
     input.timeOfDay !== undefined ? normalizeTimeOfDay(input.timeOfDay) : existing.timeOfDay;
   const enabled = typeof input.enabled === "boolean" ? (input.enabled ? 1 : 0) : existing.enabled ? 1 : 0;
+  const targetType = input.targetType !== undefined ? normalizeTargetType(input.targetType) : existing.targetType;
+  const targetAgentId =
+    input.targetAgentId !== undefined
+      ? typeof input.targetAgentId === "string" && input.targetAgentId.trim()
+        ? input.targetAgentId.trim()
+        : null
+      : existing.targetAgentId;
+  const targetWorkflowId =
+    input.targetWorkflowId !== undefined
+      ? typeof input.targetWorkflowId === "string" && input.targetWorkflowId.trim()
+        ? input.targetWorkflowId.trim()
+        : null
+      : existing.targetWorkflowId;
   const nextRunAt = computeNextRunAt(schedule, timeOfDay);
 
   db.prepare(
     `UPDATE assistant_recurring_tasks
-     SET title = ?, description = ?, schedule = ?, time_of_day = ?, enabled = ?, next_run_at = ?, updated_at = datetime('now')
+     SET title = ?, description = ?, schedule = ?, time_of_day = ?, enabled = ?,
+         target_type = ?, target_agent_id = ?, target_workflow_id = ?,
+         next_run_at = ?, updated_at = datetime('now')
      WHERE id = ?`,
-  ).run(title, description, schedule, timeOfDay, enabled, nextRunAt, id);
+  ).run(
+    title,
+    description,
+    schedule,
+    timeOfDay,
+    enabled,
+    targetType,
+    targetAgentId,
+    targetWorkflowId,
+    nextRunAt,
+    id,
+  );
 
   return getRecurringTask(db, id);
 }
@@ -637,7 +698,7 @@ export function updateRecurringTask(
 export function runRecurringTaskNow(
   db: AppDatabase,
   id: string,
-): { task: AssistantRecurringTask; todo: AssistantTodo } | null {
+): { task: AssistantRecurringTask; todo: AssistantTodo; inboxItemId?: string; jobId?: string } | null {
   const existing = getRecurringTask(db, id);
   if (!existing) return null;
 
@@ -657,15 +718,54 @@ export function runRecurringTaskNow(
     dueAt: now.toISOString().slice(0, 10),
   });
 
+  let inboxItemId: string | undefined;
+  let jobId: string | undefined;
+
+  if (existing.targetType === "role_inbox" && existing.targetAgentId) {
+    try {
+      const item = createInboxItem(db, {
+        agentId: existing.targetAgentId,
+        title: existing.title,
+        description: existing.description,
+        sourceType: "recurring",
+        sourceId: existing.id,
+        workflowId: existing.targetWorkflowId,
+      });
+      inboxItemId = item.id;
+      const job = enqueueJob(db, {
+        kind: "employee_task",
+        payload: { inboxItemId: item.id, agentId: existing.targetAgentId },
+      });
+      jobId = job.id;
+    } catch {
+      // Ajan silindiyse bildirim yine de üretilir.
+    }
+  } else if (existing.targetType === "workflow" && existing.targetWorkflowId) {
+    const job = enqueueJob(db, {
+      kind: "workflow_run",
+      payload: {
+        workflowId: existing.targetWorkflowId,
+        input: existing.description || existing.title,
+        sourceId: existing.id,
+      },
+    });
+    jobId = job.id;
+  }
+
   createNotification(db, {
     kind: "recurring_due",
     title: `Tekrarlayan görev: ${existing.title}`,
-    body: "Yapılacaklar listesine eklendi.",
+    body:
+      existing.targetType === "role_inbox"
+        ? "Ajan iş kutusuna eklendi."
+        : existing.targetType === "workflow"
+          ? "İş akışı kuyruğa alındı."
+          : "Yapılacaklar listesine eklendi.",
     sourceType: "recurring",
     sourceId: existing.id,
   });
 
-  return { task: getRecurringTask(db, id)!, todo };
+  return { task: getRecurringTask(db, id)!, todo, inboxItemId, jobId };
 }
 
 export function checkDueRecurringTasks(db: AppDatabase): number {

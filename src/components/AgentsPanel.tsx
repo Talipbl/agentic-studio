@@ -1,10 +1,17 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  approveEmployeeInboxItem,
   createAgent,
+  createEmployeeInboxItem,
   deleteAgent,
+  deleteEmployeeInboxItem,
+  fetchEmployeeInbox,
   updateAgent,
+  updateEmployeeInboxStatus,
   type Agent,
   type ModelChoice,
+  type RoleInboxItem,
+  type RoleInboxStatus,
   type ToolInfo,
   type ToolName,
 } from "../api";
@@ -78,6 +85,18 @@ function colorForAgent(agentId: string, index: number): string {
 }
 
 export function AgentsPanel({ agents, availableTools, modelOptions, onChanged }: Props) {
+  const [panelTab, setPanelTab] = useState<"agents" | "inbox">("agents");
+  const [inboxItems, setInboxItems] = useState<RoleInboxItem[]>([]);
+  const [inboxLoading, setInboxLoading] = useState(false);
+  const [inboxAgentFilter, setInboxAgentFilter] = useState("");
+  const [inboxStatusFilter, setInboxStatusFilter] = useState<"" | RoleInboxStatus>("");
+  const [newTaskAgentId, setNewTaskAgentId] = useState("");
+  const [newTaskTitle, setNewTaskTitle] = useState("");
+  const [newTaskDesc, setNewTaskDesc] = useState("");
+  const [newTaskPriority, setNewTaskPriority] = useState<"low" | "normal" | "high">("normal");
+  const [newTaskRequiresApproval, setNewTaskRequiresApproval] = useState(false);
+  const [creatingTask, setCreatingTask] = useState(false);
+
   const [search, setSearch] = useState("");
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -274,6 +293,93 @@ export function AgentsPanel({ agents, availableTools, modelOptions, onChanged }:
   const hasSavedMissingModel =
     Boolean(modelKey) && !modelOptions.some((option) => option.key === modelKey);
 
+  const refreshInbox = useCallback(async () => {
+    setInboxLoading(true);
+    try {
+      const data = await fetchEmployeeInbox({
+        agentId: inboxAgentFilter || undefined,
+        status: inboxStatusFilter || undefined,
+      });
+      setInboxItems(data.items);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "İş kutusu yüklenemedi.");
+    } finally {
+      setInboxLoading(false);
+    }
+  }, [inboxAgentFilter, inboxStatusFilter]);
+
+  useEffect(() => {
+    if (!newTaskAgentId && agents.length > 0) {
+      setNewTaskAgentId(agents[0].id);
+    }
+  }, [agents, newTaskAgentId]);
+
+  useEffect(() => {
+    void refreshInbox();
+  }, [refreshInbox]);
+
+  const openInboxCount = useMemo(
+    () => inboxItems.filter((i) => i.status === "pending" || i.status === "needs_approval").length,
+    [inboxItems],
+  );
+
+  async function handleCreateInboxTask(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newTaskAgentId || !newTaskTitle.trim() || creatingTask) return;
+    setCreatingTask(true);
+    setError(null);
+    try {
+      await createEmployeeInboxItem({
+        agentId: newTaskAgentId,
+        title: newTaskTitle.trim(),
+        description: newTaskDesc.trim(),
+        priority: newTaskPriority,
+        requiresApproval: newTaskRequiresApproval,
+        enqueue: !newTaskRequiresApproval,
+      });
+      setNewTaskTitle("");
+      setNewTaskDesc("");
+      setNewTaskRequiresApproval(false);
+      setNotice("Görev ajanın iş kutusuna eklendi.");
+      await refreshInbox();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Görev eklenemedi.");
+    } finally {
+      setCreatingTask(false);
+    }
+  }
+
+  async function handleInboxApprove(id: string, approved: boolean) {
+    setError(null);
+    try {
+      await approveEmployeeInboxItem(id, approved);
+      setNotice(approved ? "İstisna onaylandı ve kuyruğa alındı." : "İstisna reddedildi.");
+      await refreshInbox();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "İşlem başarısız.");
+    }
+  }
+
+  async function handleInboxComplete(id: string) {
+    setError(null);
+    try {
+      await updateEmployeeInboxStatus(id, "completed", "Kullanıcı tarafından tamamlandı.");
+      await refreshInbox();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Durum güncellenemedi.");
+    }
+  }
+
+  async function handleInboxDelete(id: string) {
+    setError(null);
+    try {
+      await deleteEmployeeInboxItem(id);
+      await refreshInbox();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Öğe silinemedi.");
+    }
+  }
+
   return (
     <section className="agents-page">
       <div className="agents-page-head">
@@ -283,31 +389,58 @@ export function AgentsPanel({ agents, availableTools, modelOptions, onChanged }:
             <span className="agents-count-pill">{agents.length} ajan</span>
           </div>
           <p className="muted small">
-            Buradaki tüm ajanlar çalışma alanı Ajan Paletinde yer alır; sistem talimatları, varsayılan modelleri ve araç yetkileri buradan yönetilir.
+            Buradaki tüm ajanlar çalışma alanı Ajan Paletinde yer alır; sistem talimatları, varsayılan modelleri, araç yetkileri ve rol iş kutuları buradan yönetilir.
           </p>
         </div>
         <div className="agents-head-actions">
-          <div className="agents-search-wrap">
-            <input
-              className="agents-search-input"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Ajan, rol veya araç ara..."
-            />
-            {search && (
-              <button
-                type="button"
-                className="task-search-clear"
-                title="Aramayı temizle"
-                onClick={() => setSearch("")}
-              >
-                ×
-              </button>
-            )}
+          <div className="ast-tabs" role="tablist" aria-label="Ajan paneli sekmeleri">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={panelTab === "agents"}
+              className={`ast-tab${panelTab === "agents" ? " active" : ""}`}
+              onClick={() => setPanelTab("agents")}
+            >
+              Ajanlar ({agents.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={panelTab === "inbox"}
+              className={`ast-tab${panelTab === "inbox" ? " active" : ""}`}
+              onClick={() => {
+                setPanelTab("inbox");
+                void refreshInbox();
+              }}
+            >
+              İş Kutusu ({openInboxCount})
+            </button>
           </div>
-          <button type="button" className="studio-btn primary agents-create-btn" onClick={openCreateModal}>
-            + Yeni Ajan
-          </button>
+          {panelTab === "agents" && (
+            <>
+              <div className="agents-search-wrap">
+                <input
+                  className="agents-search-input"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Ajan, rol veya araç ara..."
+                />
+                {search && (
+                  <button
+                    type="button"
+                    className="task-search-clear"
+                    title="Aramayı temizle"
+                    onClick={() => setSearch("")}
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+              <button type="button" className="studio-btn primary agents-create-btn" onClick={openCreateModal}>
+                + Yeni Ajan
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -329,7 +462,7 @@ export function AgentsPanel({ agents, availableTools, modelOptions, onChanged }:
         </div>
       )}
 
-      {filteredAgents.length === 0 ? (
+      {panelTab === "agents" && (filteredAgents.length === 0 ? (
         <div className="agents-empty-state">
           <div className="agents-empty-title">
             {agents.length === 0 ? "Henüz tanımlı ajan yok" : "Aramanızla eşleşen ajan bulunamadı"}
@@ -426,6 +559,194 @@ export function AgentsPanel({ agents, availableTools, modelOptions, onChanged }:
               </article>
             );
           })}
+        </div>
+      ))}
+
+      {panelTab === "inbox" && (
+        <div className="ast-section-stack">
+          <form className="ast-form-card" onSubmit={(e) => void handleCreateInboxTask(e)}>
+            <div className="wf-section-head">
+              <h3>Ajan İş Kutusuna Görev Ata</h3>
+              <button
+                type="button"
+                className="studio-btn"
+                onClick={() => void refreshInbox()}
+                disabled={inboxLoading}
+              >
+                ⟳ Yenile
+              </button>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 140px", gap: 10 }}>
+              <select
+                className="studio-select"
+                value={newTaskAgentId}
+                onChange={(e) => setNewTaskAgentId(e.target.value)}
+                aria-label="Hedef ajan"
+              >
+                {agents.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name} ({a.role})
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                value={newTaskTitle}
+                onChange={(e) => setNewTaskTitle(e.target.value)}
+                placeholder="Görev başlığı (ör. Haftalık güvenlik özeti hazırla)"
+              />
+              <select
+                className="studio-select"
+                value={newTaskPriority}
+                onChange={(e) => setNewTaskPriority(e.target.value as "low" | "normal" | "high")}
+                aria-label="Öncelik"
+              >
+                <option value="low">Düşük</option>
+                <option value="normal">Normal</option>
+                <option value="high">Yüksek</option>
+              </select>
+            </div>
+            <textarea
+              rows={2}
+              value={newTaskDesc}
+              onChange={(e) => setNewTaskDesc(e.target.value)}
+              placeholder="Açıklama veya teslim beklentisi (isteğe bağlı)..."
+            />
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  checked={newTaskRequiresApproval}
+                  onChange={(e) => setNewTaskRequiresApproval(e.target.checked)}
+                />
+                Çalıştırmadan önce istisna onayı iste
+              </label>
+              <button
+                type="submit"
+                className="studio-btn primary"
+                disabled={creatingTask || !newTaskAgentId || !newTaskTitle.trim()}
+              >
+                {creatingTask ? "Ekleniyor…" : "+ İş Kutusuna Ekle"}
+              </button>
+            </div>
+          </form>
+
+          <div className="ast-form-card">
+            <div className="wf-section-head">
+              <h3>Rol İş Kutusu ({inboxItems.length})</h3>
+              <div style={{ display: "flex", gap: 8 }}>
+                <select
+                  className="studio-select"
+                  value={inboxAgentFilter}
+                  onChange={(e) => setInboxAgentFilter(e.target.value)}
+                  aria-label="Ajana göre filtrele"
+                >
+                  <option value="">Tüm ajanlar</option>
+                  {agents.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  className="studio-select"
+                  value={inboxStatusFilter}
+                  onChange={(e) => setInboxStatusFilter(e.target.value as "" | RoleInboxStatus)}
+                  aria-label="Duruma göre filtrele"
+                >
+                  <option value="">Tüm durumlar</option>
+                  <option value="needs_approval">Onay bekliyor</option>
+                  <option value="pending">Bekliyor</option>
+                  <option value="in_progress">Çalışıyor</option>
+                  <option value="completed">Tamamlandı</option>
+                  <option value="rejected">Reddedildi</option>
+                  <option value="failed">Hata</option>
+                </select>
+              </div>
+            </div>
+
+            {inboxItems.length === 0 ? (
+              <p className="muted small">Seçili filtre için iş kutusu öğesi yok.</p>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                {inboxItems.map((item) => (
+                  <div
+                    key={item.id}
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: 10,
+                      border: "1px solid var(--border)",
+                      background: "var(--bg-elevated)",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "flex-start",
+                      gap: 12,
+                    }}
+                  >
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <strong>{item.title}</strong>
+                        <span className="agents-count-pill">{item.agentName ?? item.agentId}</span>
+                        <span className="agents-count-pill">{item.status}</span>
+                        <span className="muted small">({item.priority})</span>
+                      </div>
+                      {item.description && (
+                        <p className="muted small" style={{ margin: "4px 0 0" }}>
+                          {item.description}
+                        </p>
+                      )}
+                      {item.output && (
+                        <p className="small" style={{ margin: "6px 0 0" }}>
+                          {item.output}
+                        </p>
+                      )}
+                      {item.error && (
+                        <p className="small" style={{ margin: "6px 0 0", color: "#f87171" }}>
+                          {item.error}
+                        </p>
+                      )}
+                    </div>
+                    <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                      {item.status === "needs_approval" && (
+                        <>
+                          <button
+                            type="button"
+                            className="studio-btn primary"
+                            onClick={() => void handleInboxApprove(item.id, true)}
+                          >
+                            Onayla
+                          </button>
+                          <button
+                            type="button"
+                            className="studio-btn danger-btn"
+                            onClick={() => void handleInboxApprove(item.id, false)}
+                          >
+                            Reddet
+                          </button>
+                        </>
+                      )}
+                      {(item.status === "pending" || item.status === "in_progress") && (
+                        <button
+                          type="button"
+                          className="studio-btn"
+                          onClick={() => void handleInboxComplete(item.id)}
+                        >
+                          Tamamla
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="studio-btn danger-btn"
+                        onClick={() => void handleInboxDelete(item.id)}
+                      >
+                        Sil
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
