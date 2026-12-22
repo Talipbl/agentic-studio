@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { RefreshIcon } from "./ui";
 import {
   createAssistantNote,
   createAssistantTodo,
@@ -634,7 +635,8 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
             disabled={refreshing}
             onClick={() => void handleManualRefresh()}
           >
-            {refreshing ? "Yenileniyor…" : "⟳ Yenile"}
+            <RefreshIcon className={refreshing ? "ui-icon-spin" : undefined} />
+            <span>{refreshing ? "Yenileniyor…" : "Yenile"}</span>
           </button>
         </div>
       </div>
@@ -1411,7 +1413,8 @@ export function AssistantPanel({ modelOptions, workspaceDir }: Props) {
                             disabled={syncingCalId === s.id}
                             onClick={() => void handleSyncSource(s.id)}
                           >
-                            {syncingCalId === s.id ? "Eşitleniyor…" : "⟳ Eşitle"}
+                            <RefreshIcon size={13} className={syncingCalId === s.id ? "ui-icon-spin" : undefined} />
+                            <span>{syncingCalId === s.id ? "Eşitleniyor…" : "Eşitle"}</span>
                           </button>
                         )}
                         <button

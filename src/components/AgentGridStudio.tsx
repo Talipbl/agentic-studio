@@ -48,10 +48,26 @@ import {
   type TaskEvaluation,
 } from "../api";
 import { WorkspacePicker } from "./WorkspacePicker";
+import { isTauriRuntime, pickSaveMarkdownPath } from "../workspace";
 import { NotificationCenter } from "./NotificationCenter";
 import { QuickTaskModal } from "./QuickTaskModal";
 import { MemoryPanel } from "./MemoryPanel";
-import { isTauriRuntime } from "../workspace";
+import { WorkspaceChip } from "./shell/WorkspaceChip";
+import { OrchestrationConfigPopover } from "./studio/OrchestrationConfigPopover";
+import {
+  MenuIcon,
+  PROJECT_ICONS,
+  ProjectIcon,
+  ProjectIconGlyph,
+  PromptDialog,
+  RefreshIcon,
+  SearchIcon,
+  SettingsIcon,
+  TrashIcon,
+  resolveProjectIcon,
+  useToast,
+  type ProjectIconId,
+} from "./ui";
 import "../agent-grid.css";
 
 type ChoiceOption = ModelChoice & { key: string; label: string };
@@ -81,6 +97,10 @@ type Props = {
   onChangeSecondaryView: (view: SecondaryView) => void;
   renderSecondaryPanel: () => React.ReactNode;
   onRefreshAgents?: () => Promise<void> | void;
+  embeddedInShell?: boolean;
+  externalPromptRequest?: { id: number; prompt: string } | null;
+  externalCliModelKey?: { id: number; key: string } | null;
+  topRightSlot?: React.ReactNode;
 };
 
 type NodeStatus = "idle" | "waiting" | "running" | "done" | "stopped" | "error";
@@ -145,6 +165,7 @@ type StudioTask = {
   subtitle: string;
   status: NodeStatus;
   updatedAt: string;
+  lastActivityTs?: number;
   presetId: string;
   orchestratorModelKey: string;
   plan: OrchestratorPlan | null;
@@ -165,7 +186,7 @@ const MAX_SIDEBAR_WIDTH = 540;
 const NODE_W = 244;
 const NODE_H = 146;
 
-const PROJECT_COLORS = ["#3b82f6", "#10b981", "#f59e0b", "#ec4899", "#8b5cf6", "#06b6d4"];
+const PROJECT_COLORS = ["#3b82f6", "#10b981", "#f59e0b", "#ec4899", "#8b5cf6", "#06b6d4", "#ef4444"];
 const AGENT_PALETTE_COLORS = ["#3b82f6", "#f59e0b", "#10b981", "#ec4899", "#8b5cf6", "#06b6d4"];
 const QUICK_PROMPTS = [
   "Projeyi analiz et ve mimari özet çıkar",
@@ -243,6 +264,7 @@ function createBlankTask(index: number, readyLabel: string): StudioTask {
     subtitle: "Henüz talimat gönderilmedi",
     status: "idle",
     updatedAt: nowShort(),
+    lastActivityTs: Date.now(),
     presetId: "builtin-preset-auto",
     orchestratorModelKey: "auto",
     plan: null,
@@ -371,7 +393,12 @@ export function AgentGridStudio({
   onChangeSecondaryView,
   renderSecondaryPanel,
   onRefreshAgents,
+  embeddedInShell = false,
+  externalPromptRequest = null,
+  externalCliModelKey = null,
+  topRightSlot,
 }: Props) {
+  const { pushToast: pushGlobalToast } = useToast();
   const readyCliTools = useMemo(() => cliTools.filter((t) => t.state === "ready"), [cliTools]);
   const readySummary = useMemo(() => {
     if (readyCliTools.length > 0) {
@@ -389,7 +416,37 @@ export function AgentGridStudio({
   tasksRef.current = tasks;
   const [activeTaskId, setActiveTaskId] = useState<string>(() => tasks[0]?.id ?? "");
   const [searchQuery, setSearchQuery] = useState("");
+  const [taskStatusFilter, setTaskStatusFilter] = useState<"all" | "active" | "done">("all");
+  const [renameProjectTarget, setRenameProjectTarget] = useState<Project | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarHovered, setSidebarHovered] = useState(false);
+  const sidebarHoverTimerRef = useRef<number | null>(null);
+
+  const openHoverSidebar = useCallback(() => {
+    if (sidebarHoverTimerRef.current !== null) {
+      window.clearTimeout(sidebarHoverTimerRef.current);
+      sidebarHoverTimerRef.current = null;
+    }
+    setSidebarHovered(true);
+  }, []);
+
+  const scheduleCloseHoverSidebar = useCallback(() => {
+    if (sidebarHoverTimerRef.current !== null) {
+      window.clearTimeout(sidebarHoverTimerRef.current);
+    }
+    sidebarHoverTimerRef.current = window.setTimeout(() => {
+      sidebarHoverTimerRef.current = null;
+      setSidebarHovered(false);
+    }, 180);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (sidebarHoverTimerRef.current !== null) {
+        window.clearTimeout(sidebarHoverTimerRef.current);
+      }
+    };
+  }, []);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteSearch, setPaletteSearch] = useState("");
 
@@ -494,6 +551,7 @@ export function AgentGridStudio({
   const [exportNotice, setExportNotice] = useState<string | null>(null);
 
   useEffect(() => {
+    if (embeddedInShell) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -521,29 +579,113 @@ export function AgentGridStudio({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onChangeSecondaryView, quickTaskOpen]);
+  }, [embeddedInShell, onChangeSecondaryView, quickTaskOpen]);
+
+  useEffect(() => {
+    if (!externalPromptRequest) return;
+    setChatInput(externalPromptRequest.prompt);
+    setShowChatPanel(true);
+    window.setTimeout(() => chatInputRef.current?.focus(), 40);
+  }, [externalPromptRequest]);
+
+  useEffect(() => {
+    if (!externalCliModelKey || !activeTaskId) return;
+    setTasks((prev) =>
+      prev.map((t) =>
+        t.id === activeTaskId ? { ...t, orchestratorModelKey: externalCliModelKey.key } : t,
+      ),
+    );
+    setShowChatPanel(true);
+    pushGlobalToast({
+      title: "CLI aracı seçildi",
+      body: "Aktif görev yönetici modeli güncellendi.",
+      tone: "success",
+    });
+  }, [externalCliModelKey, activeTaskId, pushGlobalToast]);
 
   async function handleExportActiveTask() {
     if (!activeTask) return;
+    const slug =
+      activeTask.title
+        .toLowerCase()
+        .replace(/[^a-z0-9\p{L}]+/giu, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 48) || "gorev";
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const suggestedName = `gorev-${slug}-${stamp}.md`;
+    const payload = {
+      title: activeTask.title,
+      workspaceDir,
+      messages: activeTask.chatMessages.map((m) => ({
+        sender: m.sender,
+        time: m.time,
+        text: m.text,
+      })),
+      nodes: activeTask.nodes.map((n) => ({
+        name: n.name,
+        role: n.role,
+        status: n.status,
+        output: n.messages
+          .filter((m) => m.type === "output")
+          .map((m) => m.text)
+          .join("\n\n"),
+      })),
+    };
+
     try {
-      const res = await exportStudioTaskMarkdown({
-        title: activeTask.title,
-        workspaceDir,
-        messages: activeTask.chatMessages.map((m) => ({
-          sender: m.sender,
-          time: m.time,
-          text: m.text,
-        })),
-        nodes: activeTask.nodes.map((n) => ({
-          name: n.name,
-          role: n.role,
-          status: n.status,
-          output: n.messages
-            .filter((m) => m.type === "output")
-            .map((m) => m.text)
-            .join("\n\n"),
-        })),
-      });
+      if (isTauriRuntime()) {
+        const targetPath = await pickSaveMarkdownPath(suggestedName, workspaceDir);
+        if (!targetPath) return;
+        const res = await exportStudioTaskMarkdown({ ...payload, targetPath });
+        setExportNotice(`Kaydedildi: ${res.path}`);
+        window.setTimeout(() => setExportNotice(null), 5000);
+        return;
+      }
+
+      const savePicker = (
+        window as Window & {
+          showSaveFilePicker?: (options?: {
+            suggestedName?: string;
+            types?: Array<{ description?: string; accept: Record<string, string[]> }>;
+          }) => Promise<{
+            name: string;
+            createWritable: () => Promise<{
+              write: (data: string) => Promise<void>;
+              close: () => Promise<void>;
+            }>;
+          }>;
+        }
+      ).showSaveFilePicker;
+
+      if (typeof savePicker === "function") {
+        let handle: {
+          name: string;
+          createWritable: () => Promise<{
+            write: (data: string) => Promise<void>;
+            close: () => Promise<void>;
+          }>;
+        };
+        try {
+          handle = await savePicker({
+            suggestedName,
+            types: [{ description: "Markdown", accept: { "text/markdown": [".md"] } }],
+          });
+        } catch (pickerErr) {
+          if (pickerErr instanceof DOMException && pickerErr.name === "AbortError") {
+            return;
+          }
+          throw pickerErr;
+        }
+        const res = await exportStudioTaskMarkdown({ ...payload, skipWrite: true });
+        const writable = await handle.createWritable();
+        await writable.write(res.markdown);
+        await writable.close();
+        setExportNotice(`Kaydedildi: ${handle.name}`);
+        window.setTimeout(() => setExportNotice(null), 5000);
+        return;
+      }
+
+      const res = await exportStudioTaskMarkdown(payload);
       const blob = new Blob([res.markdown], { type: "text/markdown;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -597,13 +739,23 @@ export function AgentGridStudio({
   const pendingRagSourcesRef = useRef<RagSource[]>([]);
   const isDesktop = useMemo(() => isTauriRuntime(), []);
 
-  const pushToast = useCallback((type: ToastItem["type"], text: string) => {
-    const id = Date.now() + Math.floor(Math.random() * 1000);
-    setToasts((prev) => [...prev.slice(-3), { id, type, text }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, 3600);
-  }, []);
+  const pushToast = useCallback(
+    (type: ToastItem["type"], text: string) => {
+      if (embeddedInShell) {
+        pushGlobalToast({
+          title: text,
+          tone: type === "error" ? "danger" : type === "success" ? "success" : "info",
+        });
+        return;
+      }
+      const id = Date.now() + Math.floor(Math.random() * 1000);
+      setToasts((prev) => [...prev.slice(-3), { id, type, text }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, 3600);
+    },
+    [embeddedInShell, pushGlobalToast],
+  );
 
   const copyText = useCallback(
     async (key: string, text: string) => {
@@ -626,6 +778,7 @@ export function AgentGridStudio({
   const [creatingProjectBusy, setCreatingProjectBusy] = useState(false);
   const [newProjectName, setNewProjectName] = useState("");
   const [newProjectColor, setNewProjectColor] = useState(PROJECT_COLORS[0]);
+  const [newProjectIcon, setNewProjectIcon] = useState<ProjectIconId | "">("");
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [decisionsModal, setDecisionsModal] = useState<{
     project: Project;
@@ -668,7 +821,7 @@ export function AgentGridStudio({
 
           const normalized: StudioTask[] = remote
             .filter((s): s is Partial<StudioTask> & { id: string } => typeof s?.id === "string" && Boolean(s.id))
-            .map((s) => {
+            .map((s, idx) => {
               const nodes = Array.isArray(s.nodes) ? (s.nodes as GridNode[]) : [];
               const firstId = nodes[0]?.id ?? "";
               return {
@@ -679,6 +832,7 @@ export function AgentGridStudio({
                 subtitle: s.subtitle || "",
                 status: s.status === "running" ? "idle" : ((s.status as NodeStatus) || "idle"),
                 updatedAt: s.updatedAt || nowShort(),
+                lastActivityTs: typeof s.lastActivityTs === "number" ? s.lastActivityTs : Date.now() - idx * 1000,
                 presetId: s.presetId || "builtin-preset-auto",
                 orchestratorModelKey: s.orchestratorModelKey || "auto",
                 plan: (s.plan as OrchestratorPlan | null) ?? null,
@@ -863,7 +1017,23 @@ export function AgentGridStudio({
   }, [dialog, shortcutsOpen, decisionsModal, linkingFromNodeId, sessionMenu, nodeMenu, paletteOpen]);
 
   const updateTask = useCallback((taskId: string, updater: (t: StudioTask) => StudioTask) => {
-    setTasks((prev) => prev.map((t) => (t.id === taskId ? updater(t) : t)));
+    setTasks((prev) =>
+      prev.map((t) => {
+        if (t.id !== taskId) return t;
+        const next = updater(t);
+        const meaningfulChange =
+          next.status !== t.status ||
+          next.chatMessages !== t.chatMessages ||
+          next.nodes !== t.nodes ||
+          next.edges !== t.edges ||
+          next.plan !== t.plan ||
+          next.title !== t.title ||
+          next.subtitle !== t.subtitle ||
+          next.workspaceDir !== t.workspaceDir ||
+          next.projectId !== t.projectId;
+        return meaningfulChange ? { ...next, lastActivityTs: Date.now() } : next;
+      }),
+    );
   }, []);
 
   function handleCreateTask() {
@@ -895,15 +1065,22 @@ export function AgentGridStudio({
     window.setTimeout(() => chatInputRef.current?.focus(), 40);
   }
 
-  async function handleRenameProject(projectId: string) {
+  function handleRenameProject(projectId: string) {
     const proj = projects.find((p) => p.id === projectId);
     setProjectMenu(null);
     if (!proj) return;
-    const nextName = window.prompt("Yeni proje adı:", proj.name)?.trim();
-    if (!nextName || nextName === proj.name) return;
+    setRenameProjectTarget(proj);
+  }
+
+  async function confirmRenameProject(nextName: string) {
+    if (!renameProjectTarget) return;
+    const targetId = renameProjectTarget.id;
+    setRenameProjectTarget(null);
+    if (!nextName || nextName === renameProjectTarget.name) return;
     try {
-      const { project } = await updateProject(projectId, { name: nextName });
-      setProjects((prev) => prev.map((p) => (p.id === projectId ? project : p)));
+      const { project } = await updateProject(targetId, { name: nextName });
+      setProjects((prev) => prev.map((p) => (p.id === targetId ? project : p)));
+      pushToast("success", "Proje adı güncellendi.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Proje adı güncellenemedi.");
     }
@@ -916,6 +1093,16 @@ export function AgentGridStudio({
       setProjects((prev) => prev.map((p) => (p.id === projectId ? project : p)));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Proje rengi güncellenemedi.");
+    }
+  }
+
+  async function handleChangeProjectIcon(projectId: string, icon: ProjectIconId) {
+    setProjectMenu(null);
+    try {
+      const { project } = await updateProject(projectId, { icon });
+      setProjects((prev) => prev.map((p) => (p.id === projectId ? project : p)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Proje ikonu güncellenemedi.");
     }
   }
 
@@ -3298,10 +3485,12 @@ export function AgentGridStudio({
       const res = await createProject({
         name,
         color: newProjectColor,
+        icon: newProjectIcon || undefined,
         workspaceDir: workspaceDir.trim() || null,
       });
       setProjects((prev) => [res.project, ...prev]);
       setNewProjectName("");
+      setNewProjectIcon("");
       setCreatingProject(false);
       if (activeTask && !activeTask.projectId) {
         updateTask(activeTask.id, (t) => ({ ...t, projectId: res.project.id }));
@@ -3681,11 +3870,29 @@ export function AgentGridStudio({
     }
   }
 
-  const filteredTasks = tasks.filter(
-    (t) =>
-      t.title.toLowerCase().includes(searchQuery.toLowerCase().trim()) ||
-      t.subtitle.toLowerCase().includes(searchQuery.toLowerCase().trim()),
-  );
+  const sortTasksByActivity = useCallback((list: StudioTask[]) => {
+    return [...list].sort((a, b) => {
+      const aLive = a.status === "running" || a.status === "waiting" ? 1 : 0;
+      const bLive = b.status === "running" || b.status === "waiting" ? 1 : 0;
+      if (aLive !== bLive) return bLive - aLive;
+      const aTs = a.lastActivityTs ?? 0;
+      const bTs = b.lastActivityTs ?? 0;
+      if (aTs !== bTs) return bTs - aTs;
+      return 0;
+    });
+  }, []);
+
+  const filteredTasks = tasks.filter((t) => {
+    const q = searchQuery.toLowerCase().trim();
+    const matchesSearch =
+      !q ||
+      t.title.toLowerCase().includes(q) ||
+      t.subtitle.toLowerCase().includes(q);
+    if (!matchesSearch) return false;
+    if (taskStatusFilter === "active") return t.status === "running" || t.status === "waiting";
+    if (taskStatusFilter === "done") return t.status === "done";
+    return true;
+  });
   const activeCount = tasks.filter((t) => t.status === "running").length;
   const activeNode = activeTask
     ? (activeTask.nodes.find((n) => n.id === activeTask.activeTab && !isChatTrigger(n)) ??
@@ -3749,24 +3956,28 @@ export function AgentGridStudio({
           <button
             type="button"
             className="icon-btn"
-            title="Görev Panelini Aç/Kapat"
+            title="Görev Panelini Aç/Kapat (Ctrl+B)"
             onClick={() => setSidebarOpen((v) => !v)}
           >
-            ☰
+            <MenuIcon />
           </button>
-          <img
-            src="/agentic-studio-icon.svg"
-            alt="Agentic Studio"
-            className="studio-logo"
-          />
+          {!embeddedInShell && (
+            <img
+              src="/agentic-studio-icon.svg"
+              alt="Agentic Studio"
+              className="studio-logo"
+            />
+          )}
           <div className="topbar-crumb">
-            <span className="topbar-crumb-title">Agentic Studio</span>
+            <span className="topbar-crumb-title">
+              {embeddedInShell ? "Stüdyo" : "Agentic Studio"}
+            </span>
             <span className="topbar-crumb-sep">/</span>
             <span className="topbar-crumb-task">
               {secondaryView
                 ? (
                     {
-                      memory: "Bellek",
+                      memory: "Yetenek & Performans",
                       agents: "Ajanlar",
                       providers: "Sağlayıcılar",
                       "cli-tools": "CLI",
@@ -3776,11 +3987,15 @@ export function AgentGridStudio({
                       assistant: "Asistan",
                       security: "Güvenlik",
                       hooks: "Hook Yönetimi",
+                      ops: "Operasyon",
                     } as Record<string, string>
                   )[secondaryView] ?? secondaryView
                 : activeTask?.title}
             </span>
           </div>
+          {embeddedInShell && (
+            <WorkspaceChip value={workspaceDir} onChange={handleWorkspaceDirChange} />
+          )}
         </div>
 
         <div className="topbar-right">
@@ -3806,21 +4021,6 @@ export function AgentGridStudio({
                 ? modelOptions
                 : modelOptions.filter((option) => !option.providerId.startsWith("cli:"));
               const currentModelKey = activeTask?.orchestratorModelKey ?? "auto";
-              const presetCliTool = activePreset?.preferredCliToolId
-                ? cliTools.find((t) => t.id === activePreset.preferredCliToolId)
-                : undefined;
-              const presetCliWarning =
-                activePreset?.preferredChannel === "cli" &&
-                activePreset.preferredCliToolId &&
-                presetCliTool?.state !== "ready"
-                  ? `${presetCliTool?.name ?? activePreset.preferredCliToolId} hazır değil (${
-                      presetCliTool?.state === "auth_required"
-                        ? "oturum açılmamış"
-                        : presetCliTool
-                          ? "kurulu değil"
-                          : "tanımlı değil"
-                    }); tercih uygulanmıyor.`
-                  : null;
               const effectiveModelKey =
                 currentModelKey === "auto" ||
                 orchestratorModelOptions.some((option) => option.key === currentModelKey)
@@ -3828,14 +4028,17 @@ export function AgentGridStudio({
                   : "auto";
               return (
             <>
-              <select
-                className="studio-select"
-                value={activeTask?.presetId ?? "builtin-preset-auto"}
-                disabled={Boolean(runningTaskId)}
-                title="Yönlendirme Preset'i"
-                onChange={(e) => {
+              <OrchestrationConfigPopover
+                presets={presets}
+                activePresetId={activeTask?.presetId ?? "builtin-preset-auto"}
+                modelOptions={modelOptions}
+                orchestratorSettings={orchestratorSettings}
+                currentModelKey={effectiveModelKey}
+                cliTools={cliTools}
+                disabled={Boolean(runningTaskId) || planning}
+                autoLabel={resolveAutoManagerLabel(orchestratorSettings, orchestratorModelOptions)}
+                onSelectPreset={(nextPresetId) => {
                   if (!activeTask) return;
-                  const nextPresetId = e.target.value;
                   const nextPreset = presets.find((p) => p.id === nextPresetId) ?? null;
                   const nextAllowsCli = !nextPreset || nextPreset.allowedChannels.includes("cli");
                   updateTask(activeTask.id, (t) => ({
@@ -3847,41 +4050,11 @@ export function AgentGridStudio({
                         : t.orchestratorModelKey,
                   }));
                 }}
-              >
-                {presets.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-              {presetCliWarning && (
-                <span
-                  className="preset-cli-warning"
-                  title={presetCliWarning}
-                  style={{ color: "var(--warning)", fontSize: 12, alignSelf: "center", maxWidth: 320 }}
-                >
-                  ⚠ {presetCliWarning}
-                </span>
-              )}
-              <select
-                className="studio-select orchestrator-model-select"
-                value={effectiveModelKey}
-                disabled={Boolean(runningTaskId) || planning}
-                title="Orkestrasyon modeli"
-                onChange={(e) =>
+                onSelectModel={(nextKey) =>
                   activeTask &&
-                  updateTask(activeTask.id, (t) => ({ ...t, orchestratorModelKey: e.target.value }))
+                  updateTask(activeTask.id, (t) => ({ ...t, orchestratorModelKey: nextKey }))
                 }
-              >
-                <option value="auto">
-                  Auto · {resolveAutoManagerLabel(orchestratorSettings, orchestratorModelOptions)}
-                </option>
-                {orchestratorModelOptions.map((option) => (
-                  <option key={option.key} value={option.key}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
+              />
               <button
                 type="button"
                 className={paletteOpen ? "studio-btn active" : "studio-btn"}
@@ -3915,14 +4088,17 @@ export function AgentGridStudio({
                   ▶ Akışı Çalıştır
                 </button>
               )}
-              <button
-                type="button"
-                className="icon-btn"
-                title="Klavye Kısayolları (Ctrl+/)"
-                onClick={() => setShortcutsOpen(true)}
-              >
-                ?
-              </button>
+              {!embeddedInShell && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="Klavye Kısayolları (Ctrl+/)"
+                  onClick={() => setShortcutsOpen(true)}
+                >
+                  ?
+                </button>
+              )}
+              {topRightSlot}
             </>
               );
             })()
@@ -3932,18 +4108,55 @@ export function AgentGridStudio({
 
       {/* MAIN BODY */}
       <div className="studio-body">
-        {/* LEFT TASKS / CHATS SIDEBAR */}
-        {sidebarOpen && (
+        {/* LEFT TASKS / CHATS SIDEBAR (Üzerine gelince açılır; ☰ / Ctrl+B / 📌 ile sabitlenir) */}
+        {!sidebarOpen && (
+          <div
+            className={`sidebar-hover-rail ${activeCount > 0 ? "has-active" : ""}`}
+            onMouseEnter={openHoverSidebar}
+            onClick={openHoverSidebar}
+            title="Görevler ve Projeler (üzerine gelin veya Ctrl+B ile sabitleyin)"
+            aria-label="Görevler panelini aç"
+          >
+            <div className="sidebar-hover-pill" />
+            {activeCount > 0 && <span className="status-dot running" />}
+          </div>
+        )}
+
+        {(sidebarOpen || sidebarHovered || Boolean(sessionMenu) || Boolean(projectMenu) || creatingProject) && (
           <>
-            <aside className="tasks-sidebar" style={{ width: sidebarWidth }}>
+            <aside
+              className={sidebarOpen ? "tasks-sidebar is-pinned" : "tasks-sidebar is-hover-overlay"}
+              style={{ width: sidebarWidth }}
+              onMouseEnter={openHoverSidebar}
+              onMouseLeave={() => {
+                if (!sidebarOpen && !sessionMenu && !projectMenu && !creatingProject) {
+                  scheduleCloseHoverSidebar();
+                }
+              }}
+            >
             <div className="sidebar-top">
-              <button
-                type="button"
-                className="studio-btn primary new-task-btn"
-                onClick={handleCreateTask}
-              >
-                + Yeni Görev / Sohbet
-              </button>
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <button
+                  type="button"
+                  className="studio-btn primary new-task-btn"
+                  style={{ flex: 1 }}
+                  onClick={handleCreateTask}
+                >
+                  + Yeni Görev / Sohbet
+                </button>
+                <button
+                  type="button"
+                  className={`icon-btn ${sidebarOpen ? "active" : ""}`}
+                  title={sidebarOpen ? "Paneli serbest bırak (üzerine gelince açılsın)" : "Sol paneli sabitle (Ctrl+B)"}
+                  onClick={() => setSidebarOpen((v) => !v)}
+                  style={{
+                    borderColor: sidebarOpen ? "var(--accent-border)" : "var(--border-default)",
+                    background: sidebarOpen ? "var(--accent-soft)" : "var(--surface-2)",
+                  }}
+                >
+                  📌
+                </button>
+              </div>
               <div className="task-search-wrap">
                 <input
                   className="task-search"
@@ -3961,6 +4174,25 @@ export function AgentGridStudio({
                     ×
                   </button>
                 )}
+              </div>
+              <div style={{ display: "flex", gap: 4 }}>
+                {(
+                  [
+                    ["all", "Tümü"],
+                    ["active", "Aktif"],
+                    ["done", "Biten"],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`ui-btn ui-btn--sm ${taskStatusFilter === id ? "ui-btn--primary" : "ui-btn--ghost"}`}
+                    style={{ flex: 1, minHeight: 25, fontSize: 11.5 }}
+                    onClick={() => setTaskStatusFilter(id)}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
             </div>
 
@@ -3996,6 +4228,26 @@ export function AgentGridStudio({
                     }
                   }}
                 />
+                <div className="project-icon-picker-grid" role="radiogroup" aria-label="Proje ikonu">
+                  {PROJECT_ICONS.map((item) => {
+                    const effectiveIcon = resolveProjectIcon(newProjectIcon, newProjectName, workspaceDir);
+                    const isSelected = effectiveIcon === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        title={item.label}
+                        className={isSelected ? "project-icon-option active" : "project-icon-option"}
+                        style={isSelected ? { color: newProjectColor, borderColor: newProjectColor } : undefined}
+                        onClick={() => setNewProjectIcon(item.id)}
+                      >
+                        <ProjectIconGlyph id={item.id} />
+                      </button>
+                    );
+                  })}
+                </div>
                 <div className="project-create-footer">
                   <div className="project-color-list" role="radiogroup" aria-label="Proje rengi">
                     {PROJECT_COLORS.map((c) => (
@@ -4028,8 +4280,60 @@ export function AgentGridStudio({
             )}
 
             <div className="task-list">
+              {/* Projesiz görevler her zaman en üstte */}
+              {(() => {
+                const ungrouped = sortTasksByActivity(
+                  filteredTasks.filter(
+                    (t) => !t.projectId || !projects.some((p) => p.id === t.projectId),
+                  ),
+                );
+                if (ungrouped.length === 0) return null;
+                return (
+                  <div className="project-group">
+                    {projects.length > 0 && (
+                      <div className="small muted" style={{ padding: "4px 6px", fontSize: 10.5 }}>
+                        Projesiz Görevler ({ungrouped.length})
+                      </div>
+                    )}
+                    {ungrouped.map((t) => {
+                      const isActive = !secondaryView && t.id === activeTask?.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          className={isActive ? "task-item active" : "task-item"}
+                          onClick={() => openSession(t.id)}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setSessionMenu({ x: e.clientX, y: e.clientY, taskId: t.id });
+                          }}
+                        >
+                          <div className="task-item-top">
+                            <div className="task-item-title-wrap">
+                              <span className={`status-dot ${t.status}`} title={statusLabel(t.status)} />
+                              <span className="task-item-title">{t.title}</span>
+                            </div>
+                            <span className="task-item-time">{t.updatedAt}</span>
+                          </div>
+                          <p className="task-item-sub">{t.subtitle}</p>
+                          <div className="task-item-meta">
+                            <span>
+                              {t.nodes.length} ajan • {t.chatMessages.length} mesaj
+                            </span>
+                            <span className="pill-tag">{statusLabel(t.status)}</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+
               {projects.map((proj) => {
-                const projTasks = filteredTasks.filter((t) => t.projectId === proj.id);
+                const projTasks = sortTasksByActivity(
+                  filteredTasks.filter((t) => t.projectId === proj.id),
+                );
                 const collapsed = Boolean(collapsedProjects[proj.id]);
                 return (
                   <div key={proj.id} className="project-group">
@@ -4047,14 +4351,20 @@ export function AgentGridStudio({
                       }}
                     >
                       <div className="project-flag-left">
-                        <span className="muted" style={{ fontSize: 10 }}>
+                        <span className="project-flag-chevron" aria-hidden="true">
                           {collapsed ? "▸" : "▾"}
                         </span>
-                        <span className="project-flag-dot" style={{ background: proj.color }} />
-                        <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        <ProjectIcon
+                          icon={proj.icon}
+                          name={proj.name}
+                          workspaceDir={proj.workspaceDir}
+                          color={proj.color}
+                          size="md"
+                        />
+                        <strong className="project-flag-name">
                           {proj.name}
                         </strong>
-                        <span className="muted" style={{ fontSize: 10 }}>({projTasks.length})</span>
+                        <span className="muted project-flag-count">({projTasks.length})</span>
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                         <button
@@ -4117,53 +4427,6 @@ export function AgentGridStudio({
                 );
               })}
 
-              {(() => {
-                const ungrouped = filteredTasks.filter(
-                  (t) => !t.projectId || !projects.some((p) => p.id === t.projectId),
-                );
-                if (ungrouped.length === 0) return null;
-                return (
-                  <div className="project-group">
-                    {projects.length > 0 && (
-                      <div className="small muted" style={{ padding: "4px 6px", fontSize: 10.5 }}>
-                        Projesiz Görevler ({ungrouped.length})
-                      </div>
-                    )}
-                    {ungrouped.map((t) => {
-                      const isActive = !secondaryView && t.id === activeTask?.id;
-                      return (
-                        <button
-                          key={t.id}
-                          type="button"
-                          className={isActive ? "task-item active" : "task-item"}
-                          onClick={() => openSession(t.id)}
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setSessionMenu({ x: e.clientX, y: e.clientY, taskId: t.id });
-                          }}
-                        >
-                          <div className="task-item-top">
-                            <div className="task-item-title-wrap">
-                              <span className={`status-dot ${t.status}`} title={statusLabel(t.status)} />
-                              <span className="task-item-title">{t.title}</span>
-                            </div>
-                            <span className="task-item-time">{t.updatedAt}</span>
-                          </div>
-                          <p className="task-item-sub">{t.subtitle}</p>
-                          <div className="task-item-meta">
-                            <span>
-                              {t.nodes.length} ajan • {t.chatMessages.length} mesaj
-                            </span>
-                            <span className="pill-tag">{statusLabel(t.status)}</span>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                );
-              })()}
-
               {filteredTasks.length === 0 && (
                 <div className="small muted" style={{ textAlign: "center", padding: 14 }}>
                   Eşleşen görev bulunamadı.
@@ -4171,6 +4434,7 @@ export function AgentGridStudio({
               )}
             </div>
 
+            {!embeddedInShell && (
             <div className="sidebar-nav-strip">
               <button
                 type="button"
@@ -4262,6 +4526,7 @@ export function AgentGridStudio({
               </button>
               <NotificationCenter />
             </div>
+            )}
 
             <div className="sidebar-footer">
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
@@ -4278,6 +4543,7 @@ export function AgentGridStudio({
               </span>
             </div>
             </aside>
+            {sidebarOpen && (
             <div
               className={isResizingSidebar ? "sidebar-resize-handle resizing" : "sidebar-resize-handle"}
               title="Sol menü genişliğini ayarlamak için sürükleyin (çift tıkla: varsayılan)"
@@ -4286,6 +4552,7 @@ export function AgentGridStudio({
             >
               <div className="sidebar-resize-pill" />
             </div>
+            )}
           </>
         )}
 
@@ -4432,7 +4699,7 @@ export function AgentGridStudio({
 
                     <div className="palette-search-wrap">
                       <span className="palette-search-icon" aria-hidden="true">
-                        ⌕
+                        <SearchIcon size={14} />
                       </span>
                       <input
                         type="text"
@@ -4483,7 +4750,10 @@ export function AgentGridStudio({
                           onChangeSecondaryView("agents");
                         }}
                       >
-                        <span>⚙ Ajanları ve Kuralları Yönet</span>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <SettingsIcon size={14} />
+                          <span>Ajanları ve Kuralları Yönet</span>
+                        </span>
                         <span className="palette-manage-arrow">→</span>
                       </button>
                       <div className="palette-tip">
@@ -4933,22 +5203,34 @@ export function AgentGridStudio({
                             </label>
                           </div>
 
-                          {isManagerNode(activeNode) && (
+                          {isManagerNode(activeNode) && (() => {
+                            const mgrPreset =
+                              presets.find((p) => p.id === (activeTask.presetId ?? "builtin-preset-auto")) ?? null;
+                            const mgrAllowsCli = !mgrPreset || mgrPreset.allowedChannels.includes("cli");
+                            const mgrModelOptions = mgrAllowsCli
+                              ? modelOptions
+                              : modelOptions.filter((o) => !o.providerId.startsWith("cli:"));
+                            const mgrEffectiveKey =
+                              activeTask.orchestratorModelKey === "auto" ||
+                              mgrModelOptions.some((o) => o.key === activeTask.orchestratorModelKey)
+                                ? activeTask.orchestratorModelKey
+                                : "auto";
+                            return (
                             <div className="agent-section-card">
                               <span className="agent-section-title">Yönetici Modeli</span>
                               <p className="small muted">
-                                Sonraki planlama adımları seçtiğiniz modele göre yürütülür.
+                                Sonraki planlama adımları seçtiğiniz modele ve aktif preset kurallarına göre yürütülür.
                               </p>
                               <select
                                 className="studio-select"
-                                value={activeTask.orchestratorModelKey}
+                                value={mgrEffectiveKey}
                                 disabled={Boolean(runningTaskId) || planning}
                                 onChange={(e) => {
                                   const key = e.target.value;
                                   const label =
                                     key === "auto"
-                                      ? `Auto · ${resolveAutoManagerLabel(orchestratorSettings, modelOptions)}`
-                                      : (modelOptions.find((o) => o.key === key)?.label ?? key);
+                                      ? `Auto · ${resolveAutoManagerLabel(orchestratorSettings, mgrModelOptions)}`
+                                      : (mgrModelOptions.find((o) => o.key === key)?.label ?? key);
                                   updateTask(activeTask.id, (t) => ({
                                     ...t,
                                     orchestratorModelKey: key,
@@ -4959,16 +5241,17 @@ export function AgentGridStudio({
                                 }}
                               >
                                 <option value="auto">
-                                  Auto · {resolveAutoManagerLabel(orchestratorSettings, modelOptions)}
+                                  Auto · {resolveAutoManagerLabel(orchestratorSettings, mgrModelOptions)}
                                 </option>
-                                {modelOptions.map((option) => (
+                                {mgrModelOptions.map((option) => (
                                   <option key={option.key} value={option.key}>
                                     {option.label}
                                   </option>
                                 ))}
                               </select>
                             </div>
-                          )}
+                            );
+                          })()}
 
                           {activeStep && activeNode.stepIndex !== undefined && (
                             <div className="agent-section-card">
@@ -5400,7 +5683,14 @@ export function AgentGridStudio({
                       onClick={() => void openProjectDecisions(activeProject)}
                       style={{ borderColor: activeProject.color }}
                     >
-                      🏷 {activeProject.name}
+                      <ProjectIcon
+                        icon={activeProject.icon}
+                        name={activeProject.name}
+                        workspaceDir={activeProject.workspaceDir}
+                        color={activeProject.color}
+                        size="sm"
+                      />
+                      <span className="task-chat-project-badge-name">{activeProject.name}</span>
                     </button>
                   )}
                 </div>
@@ -5926,6 +6216,26 @@ export function AgentGridStudio({
               Yeniden adlandır
             </button>
             <div className="context-menu-divider" />
+            <div className="context-menu-label">İkon</div>
+            <div className="project-icon-picker-grid project-icon-picker-grid--menu">
+              {PROJECT_ICONS.map((item) => {
+                const currentIcon = resolveProjectIcon(proj.icon, proj.name, proj.workspaceDir);
+                const isSelected = currentIcon === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    title={item.label}
+                    className={isSelected ? "project-icon-option active" : "project-icon-option"}
+                    style={isSelected ? { color: proj.color, borderColor: proj.color } : undefined}
+                    onClick={() => void handleChangeProjectIcon(proj.id, item.id)}
+                  >
+                    <ProjectIconGlyph id={item.id} />
+                  </button>
+                );
+              })}
+            </div>
+            <div className="context-menu-divider" />
             <div className="context-menu-label">Renk</div>
             <div style={{ display: "flex", gap: 6, padding: "4px 10px 6px" }}>
               {colors.map((c) => (
@@ -5988,9 +6298,17 @@ export function AgentGridStudio({
                 <button
                   key={p.id}
                   type="button"
+                  className="context-menu-project-btn"
                   onClick={() => assignTaskToProject(sessionMenu.taskId, p.id)}
                 >
-                  🏷 {p.name}
+                  <ProjectIcon
+                    icon={p.icon}
+                    name={p.name}
+                    workspaceDir={p.workspaceDir}
+                    color={p.color}
+                    size="sm"
+                  />
+                  <span>{p.name}</span>
                 </button>
               ))}
             </>
@@ -6041,13 +6359,15 @@ export function AgentGridStudio({
             {!protectedNode && hasOutput && (
               <button
                 type="button"
+                className="context-menu-project-btn"
                 disabled={Boolean(runningTaskId) || Boolean(singleRunningNodeId)}
                 onClick={() => {
                   setNodeMenu(null);
                   void runFeedbackFixRound(menuNode.id);
                 }}
               >
-                ↻ Bağlı Ajana Düzeltme Turu
+                <RefreshIcon size={14} />
+                <span>Bağlı Ajana Düzeltme Turu</span>
               </button>
             )}
             {!isChatTrigger(menuNode) && (
@@ -6060,10 +6380,11 @@ export function AgentGridStudio({
                 <div className="context-menu-divider" />
                 <button
                   type="button"
-                  className="danger"
+                  className="danger context-menu-project-btn"
                   onClick={() => deleteCanvasNode(menuNode.id)}
                 >
-                  🗑 Ajanı Sil
+                  <TrashIcon size={14} />
+                  <span>Ajanı Sil</span>
                 </button>
               </>
             )}
@@ -6089,8 +6410,8 @@ export function AgentGridStudio({
             style={{
               width: "min(640px, 95vw)",
               maxHeight: "82vh",
-              background: "#131a28",
-              border: "1px solid #2b3a55",
+              background: "var(--surface-2)",
+              border: "1px solid var(--border-strong)",
               borderRadius: 12,
               padding: 16,
               display: "flex",
@@ -6101,10 +6422,13 @@ export function AgentGridStudio({
             onClick={(e) => e.stopPropagation()}
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span
-                  className="project-flag-dot"
-                  style={{ background: decisionsModal.project.color, width: 12, height: 12 }}
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <ProjectIcon
+                  icon={decisionsModal.project.icon}
+                  name={decisionsModal.project.name}
+                  workspaceDir={decisionsModal.project.workspaceDir}
+                  color={decisionsModal.project.color}
+                  size="lg"
                 />
                 <strong style={{ fontSize: 15 }}>
                   {decisionsModal.project.name} — Proje Karar Hafızası
@@ -6355,6 +6679,7 @@ export function AgentGridStudio({
         </div>
       )}
 
+      {!embeddedInShell && (
       <QuickTaskModal
         open={quickTaskOpen}
         onClose={() => setQuickTaskOpen(false)}
@@ -6366,8 +6691,20 @@ export function AgentGridStudio({
         }}
         onNavigate={(view) => onChangeSecondaryView(view)}
       />
+      )}
 
-      {toasts.length > 0 && (
+      <PromptDialog
+        open={Boolean(renameProjectTarget)}
+        title="Proje Adını Düzenle"
+        label="Yeni proje adı"
+        initialValue={renameProjectTarget?.name ?? ""}
+        placeholder="Proje adı..."
+        confirmLabel="Kaydet"
+        onConfirm={(next) => void confirmRenameProject(next)}
+        onCancel={() => setRenameProjectTarget(null)}
+      />
+
+      {!embeddedInShell && toasts.length > 0 && (
         <div className="toast-stack" aria-live="polite">
           {toasts.map((toast) => (
             <div key={toast.id} className={`toast-item ${toast.type}`}>

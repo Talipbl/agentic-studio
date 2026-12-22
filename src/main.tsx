@@ -1,9 +1,17 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
+import "./styles/tokens.css";
+import "./styles/base.css";
 import App from "./App";
+import { ToastProvider } from "./components/ui";
+import { applyTheme, getStoredTheme } from "./theme";
+
+applyTheme(getStoredTheme());
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    <App />
+    <ToastProvider>
+      <App />
+    </ToastProvider>
   </React.StrictMode>,
 );

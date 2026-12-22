@@ -220,6 +220,7 @@ export function WorkflowsPanel({
   const [inspectedRun, setInspectedRun] = useState<WorkflowRunDetail | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [copiedStep, setCopiedStep] = useState<number | null>(null);
+  const [exportCategory, setExportCategory] = useState("icerik");
 
   // Çalıştırma durumu
   const [taskInput, setTaskInput] = useState("");
@@ -901,34 +902,56 @@ export function WorkflowsPanel({
                 </span>
               )}
             </div>
-            {inspectedRun && (
-              <div style={{ display: "flex", gap: 6 }}>
-                <button
-                  type="button"
-                  className="studio-btn"
-                  onClick={async () => {
-                    try {
-                      const res = await exportVersionedWorkflowRun(inspectedRun.run.id, {
-                        workspaceDir: workspaceDir.trim() || undefined,
-                        category: "icerik",
-                      });
-                      setNotice(`Sürümlü dışa aktarıldı: exports/${res.category}/${res.filename}`);
-                    } catch (err) {
-                      setRunError(err instanceof Error ? err.message : "Dışa aktarılamadı.");
-                    }
-                  }}
-                >
-                  Kaynaklı Dışa Aktar (v+)
-                </button>
-                <button
-                  type="button"
-                  className="studio-btn"
-                  onClick={() => setInspectedRun(null)}
-                >
-                  × İncelemeyi Kapat
-                </button>
+            {(() => {
+              const exportRunId = inspectedRun?.run.id ?? (!running && activeRunId ? activeRunId : null);
+              if (!exportRunId && !inspectedRun) return null;
+              return (
+              <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                {exportRunId && (
+                  <>
+                    <select
+                      className="studio-select"
+                      value={exportCategory}
+                      onChange={(e) => setExportCategory(e.target.value)}
+                      aria-label="Dışa aktarma kategorisi"
+                      style={{ width: "auto", minHeight: 30, fontSize: 12 }}
+                    >
+                      <option value="icerik">icerik</option>
+                      <option value="belge">belge</option>
+                      <option value="rapor">rapor</option>
+                      <option value="ozet">ozet</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="studio-btn primary"
+                      onClick={async () => {
+                        try {
+                          const res = await exportVersionedWorkflowRun(exportRunId, {
+                            workspaceDir: workspaceDir.trim() || undefined,
+                            category: exportCategory,
+                          });
+                          setNotice(`Sürümlü dışa aktarıldı: exports/${res.category}/${res.filename}`);
+                        } catch (err) {
+                          setRunError(err instanceof Error ? err.message : "Dışa aktarılamadı.");
+                        }
+                      }}
+                    >
+                      Kaynaklı Dışa Aktar (v+)
+                    </button>
+                  </>
+                )}
+                {inspectedRun && (
+                  <button
+                    type="button"
+                    className="studio-btn"
+                    onClick={() => setInspectedRun(null)}
+                  >
+                    × İncelemeyi Kapat
+                  </button>
+                )}
               </div>
-            )}
+              );
+            })()}
           </div>
 
           <div className="wf-output-list">

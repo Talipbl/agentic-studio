@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { RefreshIcon } from "./ui";
 import { updateCapability, type CapabilityProfile, type TaskDomain } from "../api";
 
 type Props = {
@@ -178,7 +179,8 @@ export function MemoryPanel({ profiles, domainLabels, onRefresh, onBackToCanvas 
             disabled={refreshing}
             onClick={() => void handleRefresh()}
           >
-            {refreshing ? "Yenileniyor…" : "⟳ Yenile"}
+            <RefreshIcon className={refreshing ? "ui-icon-spin" : undefined} />
+            <span>{refreshing ? "Yenileniyor…" : "Yenile"}</span>
           </button>
           <button type="button" className="studio-btn primary" onClick={onBackToCanvas}>
             ← Tuvale Dön

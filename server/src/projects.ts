@@ -17,10 +17,33 @@ function normalizeWorkspaceKey(dir: string): string {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
+const ALLOWED_PROJECT_ICONS = new Set([
+  "",
+  "folder",
+  "code",
+  "globe",
+  "server",
+  "smartphone",
+  "database",
+  "cpu",
+  "terminal",
+  "shield",
+  "rocket",
+  "layers",
+  "book",
+]);
+
+function normalizeProjectIcon(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  return ALLOWED_PROJECT_ICONS.has(trimmed) ? trimmed : undefined;
+}
+
 export type ProjectView = {
   id: string;
   name: string;
   color: string;
+  icon: string;
   workspaceDir: string | null;
   description: string;
   decisionCount: number;
@@ -41,6 +64,7 @@ type ProjectRow = {
   id: string;
   name: string;
   color: string;
+  icon?: string | null;
   workspace_dir: string | null;
   description: string;
   decision_count?: number;
@@ -62,6 +86,7 @@ function toProject(row: ProjectRow): ProjectView {
     id: row.id,
     name: row.name,
     color: row.color || "#3b82f6",
+    icon: typeof row.icon === "string" ? row.icon : "",
     workspaceDir: row.workspace_dir,
     description: row.description,
     decisionCount: Number(row.decision_count ?? 0),
@@ -108,6 +133,7 @@ export function createProject(
   input: {
     name?: unknown;
     color?: unknown;
+    icon?: unknown;
     workspaceDir?: unknown;
     description?: unknown;
   },
@@ -120,6 +146,7 @@ export function createProject(
     typeof input.color === "string" && /^#[0-9a-fA-F]{6}$/.test(input.color.trim())
       ? input.color.trim()
       : "#3b82f6";
+  const icon = normalizeProjectIcon(input.icon) ?? "";
   const workspaceDir =
     typeof input.workspaceDir === "string" && input.workspaceDir.trim()
       ? input.workspaceDir.trim()
@@ -127,9 +154,9 @@ export function createProject(
   const description = typeof input.description === "string" ? input.description.trim() : "";
   const id = randomUUID();
   db.prepare(
-    `INSERT INTO projects (id, name, color, workspace_dir, description)
-     VALUES (?, ?, ?, ?, ?)`,
-  ).run(id, name, color, workspaceDir, description);
+    `INSERT INTO projects (id, name, color, icon, workspace_dir, description)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(id, name, color, icon, workspaceDir, description);
   return getProject(db, id)!;
 }
 
@@ -242,6 +269,7 @@ export function updateProject(
   input: {
     name?: unknown;
     color?: unknown;
+    icon?: unknown;
     workspaceDir?: unknown;
     description?: unknown;
   },
@@ -256,6 +284,7 @@ export function updateProject(
     typeof input.color === "string" && /^#[0-9a-fA-F]{6}$/.test(input.color.trim())
       ? input.color.trim()
       : existing.color;
+  const icon = normalizeProjectIcon(input.icon) ?? existing.icon;
   const workspaceDir =
     input.workspaceDir === null
       ? null
@@ -267,9 +296,9 @@ export function updateProject(
 
   db.prepare(
     `UPDATE projects
-     SET name = ?, color = ?, workspace_dir = ?, description = ?, updated_at = datetime('now')
+     SET name = ?, color = ?, icon = ?, workspace_dir = ?, description = ?, updated_at = datetime('now')
      WHERE id = ?`,
-  ).run(name, color, workspaceDir, description, id);
+  ).run(name, color, icon, workspaceDir, description, id);
   return getProject(db, id);
 }
 

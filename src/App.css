@@ -1,130 +1,4 @@
-:root {
-  --bg-app: #0c0d10;
-  --bg-surface: #121418;
-  --bg-elevated: #181b21;
-  --bg-input: #0f1115;
-  --bg-hover: #21252e;
-  --border: #242832;
-  --border-strong: #343a47;
-  --accent: #4f7cff;
-  --accent-hover: #3d6bf2;
-  --accent-soft: rgba(79, 124, 255, 0.12);
-  --text-primary: #eef0f4;
-  --text-secondary: #b5bcc9;
-  --text-muted: #7e8696;
-  --danger: #e55353;
-  --success: #2ea866;
-  --warning: #d99b26;
-
-  font-family: "Segoe UI", Inter, system-ui, -apple-system, sans-serif;
-  font-size: 15px;
-  line-height: 1.5;
-  color: var(--text-primary);
-  background: var(--bg-app);
-  color-scheme: dark;
-  font-synthesis: none;
-  -webkit-font-smoothing: antialiased;
-}
-
-* {
-  box-sizing: border-box;
-  scrollbar-width: thin;
-  scrollbar-color: #2c313d transparent;
-}
-
-*::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
-}
-
-*::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-*::-webkit-scrollbar-thumb {
-  background: #2c313d;
-  border-radius: 999px;
-}
-
-*::-webkit-scrollbar-thumb:hover {
-  background: #3e4554;
-}
-
-:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
-body {
-  margin: 0;
-  min-height: 100vh;
-  overflow: hidden;
-}
-
-h1,
-h2,
-h3,
-p {
-  margin: 0;
-}
-
-button,
-input,
-select,
-textarea {
-  font: inherit;
-  color: inherit;
-}
-
-button {
-  cursor: pointer;
-  border: 1px solid var(--border-strong);
-  background: var(--bg-elevated);
-  border-radius: 8px;
-  padding: 9px 15px;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
-}
-
-button:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: #464e5f;
-}
-
-button:disabled {
-  opacity: 0.48;
-  cursor: default;
-}
-
-button.ghost {
-  background: transparent;
-  border-color: var(--border);
-}
-
-input,
-select,
-textarea {
-  background: var(--bg-input);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 8px 11px;
-  width: 100%;
-}
-
-a {
-  color: #84a9ff;
-}
-
-.muted {
-  color: var(--text-muted);
-}
-
-.small {
-  font-size: 0.82rem;
-}
-
-.error {
-  color: #f0b4b4;
-}
+/* Temel tokenlar ve sıfırlamalar src/styles/tokens.css ve src/styles/base.css içindedir. */
 
 .workspace-picker {
   display: flex;
@@ -143,15 +17,16 @@ a {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: #8796ab;
-  font-size: 0.86rem;
+  color: var(--text-muted);
+  font-size: 0.85rem;
 }
 
 .banner {
   margin: 0 20px 8px;
   padding: 10px 12px;
-  background: rgba(210, 101, 101, 0.12);
-  border-radius: 8px;
+  background: var(--status-danger-bg);
+  border: 1px solid var(--status-danger-border);
+  border-radius: var(--radius-sm);
 }
 
 /* Düzen */

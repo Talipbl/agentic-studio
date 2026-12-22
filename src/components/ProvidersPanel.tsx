@@ -9,6 +9,7 @@ import {
   type Provider,
   type ProviderKind,
 } from "../api";
+import { ConfirmDialog, useToast } from "./ui";
 
 type ChoiceOption = ModelChoice & { key: string; label: string };
 
@@ -34,6 +35,7 @@ export function ProvidersPanel({
   orchestratorSettings,
   onChanged,
 }: Props) {
+  const { pushToast } = useToast();
   const [name, setName] = useState("");
   const [kind, setKind] = useState<ProviderKind>("ollama");
   const [baseUrl, setBaseUrl] = useState(defaults.ollama ?? "");
@@ -42,6 +44,7 @@ export function ProvidersPanel({
   const [saving, setSaving] = useState(false);
   const [defaultModelKey, setDefaultModelKey] = useState("");
   const [savingDefault, setSavingDefault] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<Provider | null>(null);
 
   useEffect(() => {
     if (orchestratorSettings.providerId && orchestratorSettings.model) {
@@ -77,10 +80,14 @@ export function ProvidersPanel({
     }
   }
 
-  async function remove(id: string) {
+  async function confirmRemove() {
+    if (!deleteTarget) return;
+    const target = deleteTarget;
+    setDeleteTarget(null);
     setError(null);
     try {
-      await deleteProvider(id);
+      await deleteProvider(target.id);
+      pushToast({ title: "Sağlayıcı silindi", body: target.name, tone: "info" });
       await onChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Sağlayıcı silinemedi.");
@@ -169,7 +176,11 @@ export function ProvidersPanel({
                   </div>
                 )}
               </div>
-              <button type="button" className="ghost" onClick={() => remove(provider.id)}>
+              <button
+                type="button"
+                className="ui-btn ui-btn--danger ui-btn--sm"
+                onClick={() => setDeleteTarget(provider)}
+              >
                 Sil
               </button>
             </li>
@@ -215,6 +226,16 @@ export function ProvidersPanel({
           {saving ? "Ekleniyor…" : "Sağlayıcı ekle"}
         </button>
       </form>
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title="Sağlayıcıyı sil"
+        message={`"${deleteTarget?.name ?? ""}" sağlayıcısını kaldırmak istediğinize emin misiniz?`}
+        confirmLabel="Sil"
+        danger
+        onConfirm={() => void confirmRemove()}
+        onCancel={() => setDeleteTarget(null)}
+      />
     </section>
   );
 }

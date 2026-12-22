@@ -15,6 +15,7 @@ import {
   type ToolInfo,
   type ToolName,
 } from "../api";
+import { EnumBadge, RefreshIcon } from "./ui";
 
 type ChoiceOption = ModelChoice & { key: string; label: string };
 
@@ -23,6 +24,8 @@ type Props = {
   availableTools: ToolInfo[];
   modelOptions: ChoiceOption[];
   onChanged: () => Promise<void>;
+  initialTab?: "agents" | "inbox";
+  hideInternalTabs?: boolean;
 };
 
 type AgentTemplate = {
@@ -84,8 +87,19 @@ function colorForAgent(agentId: string, index: number): string {
   return AGENT_COLORS[index % AGENT_COLORS.length];
 }
 
-export function AgentsPanel({ agents, availableTools, modelOptions, onChanged }: Props) {
-  const [panelTab, setPanelTab] = useState<"agents" | "inbox">("agents");
+export function AgentsPanel({
+  agents,
+  availableTools,
+  modelOptions,
+  onChanged,
+  initialTab = "agents",
+  hideInternalTabs = false,
+}: Props) {
+  const [panelTab, setPanelTab] = useState<"agents" | "inbox">(initialTab);
+
+  useEffect(() => {
+    setPanelTab(initialTab);
+  }, [initialTab]);
   const [inboxItems, setInboxItems] = useState<RoleInboxItem[]>([]);
   const [inboxLoading, setInboxLoading] = useState(false);
   const [inboxAgentFilter, setInboxAgentFilter] = useState("");
@@ -309,6 +323,14 @@ export function AgentsPanel({ agents, availableTools, modelOptions, onChanged }:
   }, [inboxAgentFilter, inboxStatusFilter]);
 
   useEffect(() => {
+    if (panelTab !== "inbox") return;
+    const timer = window.setInterval(() => {
+      void refreshInbox();
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [panelTab, refreshInbox]);
+
+  useEffect(() => {
     if (!newTaskAgentId && agents.length > 0) {
       setNewTaskAgentId(agents[0].id);
     }
@@ -393,6 +415,7 @@ export function AgentsPanel({ agents, availableTools, modelOptions, onChanged }:
           </p>
         </div>
         <div className="agents-head-actions">
+          {!hideInternalTabs && (
           <div className="ast-tabs" role="tablist" aria-label="Ajan paneli sekmeleri">
             <button
               type="button"
@@ -416,6 +439,7 @@ export function AgentsPanel({ agents, availableTools, modelOptions, onChanged }:
               İş Kutusu ({openInboxCount})
             </button>
           </div>
+          )}
           {panelTab === "agents" && (
             <>
               <div className="agents-search-wrap">
@@ -573,7 +597,8 @@ export function AgentsPanel({ agents, availableTools, modelOptions, onChanged }:
                 onClick={() => void refreshInbox()}
                 disabled={inboxLoading}
               >
-                ⟳ Yenile
+                <RefreshIcon />
+                <span>Yenile</span>
               </button>
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 140px", gap: 10 }}>
@@ -687,8 +712,8 @@ export function AgentsPanel({ agents, availableTools, modelOptions, onChanged }:
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         <strong>{item.title}</strong>
                         <span className="agents-count-pill">{item.agentName ?? item.agentId}</span>
-                        <span className="agents-count-pill">{item.status}</span>
-                        <span className="muted small">({item.priority})</span>
+                        <EnumBadge value={item.status} dot />
+                        <EnumBadge value={item.priority} />
                       </div>
                       {item.description && (
                         <p className="muted small" style={{ margin: "4px 0 0" }}>

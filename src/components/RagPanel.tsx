@@ -10,20 +10,15 @@ import {
   type RagSource,
 } from "../api";
 import { WorkspacePicker } from "./WorkspacePicker";
+import { ConfirmDialog, EmptyState, EnumBadge, StatusBadge, useToast } from "./ui";
 
 type Props = {
   workspaceDir: string;
   onWorkspaceChange: (dir: string) => void;
 };
 
-const STATUS_LABEL: Record<RagIndex["status"], string> = {
-  idle: "Bekliyor",
-  indexing: "İndeksleniyor",
-  ready: "Hazır",
-  error: "Hata",
-};
-
 export function RagPanel({ workspaceDir, onWorkspaceChange }: Props) {
+  const { pushToast } = useToast();
   const [indexes, setIndexes] = useState<RagIndex[]>([]);
   const [folder, setFolder] = useState(workspaceDir);
   const [selectedIndexId, setSelectedIndexId] = useState<string | null>(null);
@@ -32,12 +27,15 @@ export function RagPanel({ workspaceDir, onWorkspaceChange }: Props) {
   const [memory, setMemory] = useState<RagSource[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<RagIndex | null>(null);
 
   async function refresh() {
     const [indexRes, memoryRes] = await Promise.all([fetchRagIndexes(), fetchMemory()]);
     setIndexes(indexRes.indexes);
     setMemory(memoryRes.items);
-    setSelectedIndexId((current) => current ?? indexRes.indexes.find((item) => item.status === "ready")?.id ?? null);
+    setSelectedIndexId(
+      (current) => current ?? indexRes.indexes.find((item) => item.status === "ready")?.id ?? null,
+    );
   }
 
   useEffect(() => {
@@ -67,6 +65,7 @@ export function RagPanel({ workspaceDir, onWorkspaceChange }: Props) {
       setSelectedIndexId(created.index.id);
       onWorkspaceChange(rootPath);
       await refresh();
+      pushToast({ title: "Klasör indeksleme başlatıldı", body: rootPath, tone: "success" });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Klasör indekslenemedi.");
     } finally {
@@ -74,10 +73,21 @@ export function RagPanel({ workspaceDir, onWorkspaceChange }: Props) {
     }
   }
 
-  async function runSearch() {
-    if (!query.trim()) {
-      return;
+  async function confirmDeleteIndex() {
+    if (!deleteTarget) return;
+    const target = deleteTarget;
+    setDeleteTarget(null);
+    try {
+      await deleteRagIndex(target.id);
+      await refresh();
+      pushToast({ title: "RAG indeksi silindi", body: target.label, tone: "info" });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "İndeks silinemedi.");
     }
+  }
+
+  async function runSearch() {
+    if (!query.trim()) return;
     setBusy(true);
     setError(null);
     try {
@@ -86,7 +96,11 @@ export function RagPanel({ workspaceDir, onWorkspaceChange }: Props) {
       );
       const result = await searchRag({
         query: query.trim(),
-        indexId: selectedIndexId ?? folderIndex?.id ?? indexes.find((item) => item.status === "ready")?.id ?? null,
+        indexId:
+          selectedIndexId ??
+          folderIndex?.id ??
+          indexes.find((item) => item.status === "ready")?.id ??
+          null,
         rootPath: folder.trim() || workspaceDir.trim() || null,
         limit: 8,
       });
@@ -101,132 +115,243 @@ export function RagPanel({ workspaceDir, onWorkspaceChange }: Props) {
   }
 
   return (
-    <section className="panel rag-panel">
-      <h2>RAG ve bellek</h2>
-      <p className="muted small">
-        Bir proje veya not klasörünü indeksleyin. Python yan servisi açıksa LlamaIndex + Chroma ve yerel
-        MiniLM kullanılır; kapalıysa Node SQLite FTS yedeği devreye girer. Görev sohbetinde “Bu klasöre
-        göre yanıtla” açıkken yanıtlar bu parçalardan ve önceki işlerden kaynak gösterir.
-      </p>
+    <div className="ui-workspace-scroll">
+      <div className="ui-workspace-container">
+        {error && (
+          <div className="banner" style={{ margin: 0 }}>
+            <span className="error">{error}</span>
+          </div>
+        )}
 
-      <div className="rag-index-form">
-        <WorkspacePicker value={folder} onChange={setFolder} disabled={busy} />
-        <button type="button" className="studio-btn primary" disabled={busy} onClick={() => void indexSelected()}>
-          {busy ? "İndeksleniyor…" : "Klasörü indeksle"}
-        </button>
-      </div>
-
-      {error && <p className="error">{error}</p>}
-
-      {indexes.length === 0 ? (
-        <p className="muted">Henüz indeks yok. Çalışma klasörünü seçip indeksleyin.</p>
-      ) : (
-        <ul className="provider-list">
-          {indexes.map((index) => (
-            <li key={index.id}>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "minmax(320px, 1fr) minmax(360px, 1.15fr)",
+            gap: 16,
+            alignItems: "start",
+          }}
+        >
+          {/* Sol Sütun: Klasör İndeksleme & İndeks Listesi */}
+          <section className="ui-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
               <div>
-                <button
-                  type="button"
-                  className={selectedIndexId === index.id ? "studio-btn active" : "studio-btn"}
-                  onClick={() => setSelectedIndexId(index.id)}
-                >
-                  {selectedIndexId === index.id ? "Seçili" : "Seç"}
-                </button>{" "}
-                <strong>{index.label}</strong>
-                <span className="muted"> · {STATUS_LABEL[index.status]}</span>
-                <div className="muted small">{index.rootPath}</div>
-                <div className="muted small">
-                  {index.fileCount} dosya · {index.chunkCount} parça · vektör:{" "}
-                  {index.embeddingMode === "python"
-                    ? "Python MiniLM"
-                    : index.embeddingMode === "provider"
-                      ? "sağlayıcı"
-                      : "yerel"}
+                <h3 style={{ fontSize: 15, fontWeight: 600 }}>Klasör İndeksleri</h3>
+                <p className="small muted">
+                  Python yan servisi açıksa LlamaIndex + Chroma MiniLM; kapalıysa SQLite FTS5 kullanılır.
+                </p>
+              </div>
+              <StatusBadge tone="info">{indexes.length} indeks</StatusBadge>
+            </div>
+
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <div style={{ flex: 1, minWidth: 180 }}>
+                <WorkspacePicker value={folder} onChange={setFolder} disabled={busy} />
+              </div>
+              <button
+                type="button"
+                className="ui-btn ui-btn--primary"
+                disabled={busy}
+                onClick={() => void indexSelected()}
+              >
+                {busy ? "İndeksleniyor..." : "Klasörü İndeksle"}
+              </button>
+            </div>
+
+            {indexes.length === 0 ? (
+              <EmptyState
+                icon="📚"
+                title="Henüz indeks yok"
+                description="Bir proje veya not klasörü seçip indekslediğinizde görev sohbetinde kaynak gösterimi aktif olur."
+              />
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {indexes.map((index) => {
+                  const selected = selectedIndexId === index.id;
+                  return (
+                    <div
+                      key={index.id}
+                      style={{
+                        padding: "11px 12px",
+                        borderRadius: "var(--radius-sm)",
+                        background: selected ? "var(--accent-soft)" : "var(--surface-1)",
+                        border: selected
+                          ? "1px solid var(--accent-border)"
+                          : "1px solid var(--border-subtle)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                          <strong style={{ fontSize: 13.5 }}>{index.label}</strong>
+                          <EnumBadge value={index.status} dot />
+                        </div>
+                        <button
+                          type="button"
+                          className={`ui-btn ui-btn--sm ${selected ? "ui-btn--primary" : ""}`}
+                          onClick={() => setSelectedIndexId(index.id)}
+                        >
+                          {selected ? "Seçili" : "Seç"}
+                        </button>
+                      </div>
+
+                      <div className="small mono muted" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                        {index.rootPath}
+                      </div>
+
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                        <span className="small muted">
+                          {index.fileCount} dosya · {index.chunkCount} parça ·{" "}
+                          {index.embeddingMode === "python"
+                            ? "Python MiniLM"
+                            : index.embeddingMode === "provider"
+                              ? "Sağlayıcı"
+                              : "Yerel FTS5"}
+                        </span>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn--sm"
+                            disabled={busy || index.status === "indexing"}
+                            onClick={() => {
+                              setBusy(true);
+                              void reindexRagIndex(index.id)
+                                .then(() => refresh())
+                                .then(() => pushToast({ title: "Yeniden indeksleme başlatıldı", tone: "info" }))
+                                .catch((err) =>
+                                  setError(err instanceof Error ? err.message : "Yeniden indekslenemedi."),
+                                )
+                                .finally(() => setBusy(false));
+                            }}
+                          >
+                            Yenile
+                          </button>
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn--danger ui-btn--sm"
+                            disabled={busy}
+                            onClick={() => setDeleteTarget(index)}
+                          >
+                            Sil
+                          </button>
+                        </div>
+                      </div>
+
+                      {index.error && <div className="error small">{index.error}</div>}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Sağ Sütun: Semantik / FTS Arama Sonuçları */}
+          <section className="ui-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div>
+              <h3 style={{ fontSize: 15, fontWeight: 600 }}>İndeks ve Bağlam Araması</h3>
+              <p className="small muted">
+                Seçili indeksteki kaynak parçalarını ve ilişkili kısa bellek kayıtlarını test edin.
+              </p>
+            </div>
+
+            <div style={{ display: "flex", gap: 8 }}>
+              <input
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Örn. SQLite şeması nasıl kuruluyor?"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void runSearch();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="ui-btn ui-btn--primary"
+                disabled={busy || !query.trim()}
+                onClick={() => void runSearch()}
+              >
+                Ara
+              </button>
+            </div>
+
+            {hits.length === 0 ? (
+              <EmptyState
+                icon="🔎"
+                title="Arama sonucu yok"
+                description="Bir sorgu yazıp Enter'a bastığınızda eşleşen dosya satırları ve benzerlik skorları burada görünür."
+              />
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div className="small muted" style={{ fontWeight: 600 }}>
+                  Kaynak Parçalar ({hits.length})
                 </div>
-                {index.error && <div className="error small">{index.error}</div>}
+                {hits.map((hit, idx) => (
+                  <article
+                    key={`${hit.path}-${idx}`}
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--surface-1)",
+                      border: "1px solid var(--border-subtle)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 5,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <code className="small mono" style={{ color: "var(--accent-text)" }}>
+                        {hit.path}
+                        {hit.startLine ? `:${hit.startLine}-${hit.endLine}` : ""}
+                      </code>
+                      <StatusBadge tone="info">{hit.score.toFixed(2)}</StatusBadge>
+                    </div>
+                    <p className="small muted" style={{ whiteSpace: "pre-wrap", lineHeight: 1.45 }}>
+                      {hit.snippet}
+                    </p>
+                  </article>
+                ))}
               </div>
-              <div className="rag-index-actions">
-                <button
-                  type="button"
-                  className="studio-btn"
-                  disabled={busy || index.status === "indexing"}
-                  onClick={() => {
-                    setBusy(true);
-                    void reindexRagIndex(index.id)
-                      .then(() => refresh())
-                      .catch((err) => setError(err instanceof Error ? err.message : "Yeniden indekslenemedi."))
-                      .finally(() => setBusy(false));
-                  }}
-                >
-                  Yeniden indeksle
-                </button>
-                <button
-                  type="button"
-                  className="studio-btn danger-btn"
-                  disabled={busy}
-                  onClick={() => {
-                    void deleteRagIndex(index.id)
-                      .then(() => refresh())
-                      .catch((err) => setError(err instanceof Error ? err.message : "İndeks silinemedi."));
-                  }}
-                >
-                  Sil
-                </button>
+            )}
+
+            {memory.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div className="small muted" style={{ fontWeight: 600 }}>
+                  İlgili Kısa Bellek ({memory.length})
+                </div>
+                {memory.slice(0, 4).map((item, idx) => (
+                  <article
+                    key={`${item.path}-${idx}`}
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--surface-1)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div className="small mono muted">{item.path}</div>
+                    <p className="small" style={{ marginTop: 3 }}>
+                      {item.snippet}
+                    </p>
+                  </article>
+                ))}
               </div>
-            </li>
-          ))}
-        </ul>
-      )}
-
-      <label>
-        İndekste ara
-        <div className="rag-index-form">
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Örn. SQLite şeması nasıl kuruluyor?"
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                void runSearch();
-              }
-            }}
-          />
-          <button type="button" className="studio-btn" disabled={busy || !query.trim()} onClick={() => void runSearch()}>
-            Ara
-          </button>
+            )}
+          </section>
         </div>
-      </label>
 
-      {hits.length > 0 && (
-        <div className="rag-hit-list">
-          <strong className="small">Kaynak parçalar</strong>
-          {hits.map((hit, idx) => (
-            <article key={`${hit.path}-${idx}`} className="rag-hit">
-              <div className="small">
-                <code>
-                  {hit.path}
-                  {hit.startLine ? `:${hit.startLine}-${hit.endLine}` : ""}
-                </code>
-                <span className="muted"> · {hit.score.toFixed(2)}</span>
-              </div>
-              <p className="small muted">{hit.snippet}</p>
-            </article>
-          ))}
-        </div>
-      )}
-
-      {memory.length > 0 && (
-        <div className="rag-hit-list">
-          <strong className="small">Kısa bellek</strong>
-          {memory.map((item, idx) => (
-            <article key={`${item.path}-${idx}`} className="rag-hit">
-              <div className="small">{item.path}</div>
-              <p className="small muted">{item.snippet}</p>
-            </article>
-          ))}
-        </div>
-      )}
-    </section>
+        <ConfirmDialog
+          open={Boolean(deleteTarget)}
+          title="RAG indeksini sil"
+          message={`"${deleteTarget?.label ?? ""}" indeksini silmek istediğinize emin misiniz? Dosyalarınız silinmez, yalnızca arama indeksi kaldırılır.`}
+          confirmLabel="Sil"
+          danger
+          onConfirm={() => void confirmDeleteIndex()}
+          onCancel={() => setDeleteTarget(null)}
+        />
+      </div>
+    </div>
   );
 }

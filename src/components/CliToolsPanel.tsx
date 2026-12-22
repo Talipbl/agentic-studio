@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { RefreshIcon } from "./ui";
 import {
   setAllCliToolModelsEnabled,
   setCliToolModelEnabled,
@@ -168,7 +169,8 @@ export function CliToolsPanel({ tools, onRefresh, onUseInChat }: Props) {
               disabled={syncingAll || Boolean(syncingId)}
               onClick={() => void handleSyncAllReady()}
             >
-              {syncingAll ? "Senkronize ediliyor…" : "⟳ Tümünü Senkronize Et"}
+              <RefreshIcon className={syncingAll ? "ui-icon-spin" : undefined} />
+              <span>{syncingAll ? "Senkronize ediliyor…" : "Tümünü Senkronize Et"}</span>
             </button>
           )}
           <button
@@ -322,7 +324,8 @@ export function CliToolsPanel({ tools, onRefresh, onUseInChat }: Props) {
                         disabled={isSyncing}
                         onClick={() => void handleSyncModels(tool)}
                       >
-                        {isSyncing ? "Senkronize ediliyor…" : "⟳ Modelleri Senkronize Et"}
+                        <RefreshIcon className={isSyncing ? "ui-icon-spin" : undefined} />
+                        <span>{isSyncing ? "Senkronize ediliyor…" : "Modelleri Senkronize Et"}</span>
                       </button>
                       {allModels.length > 0 && (
                         <button

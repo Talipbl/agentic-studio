@@ -1,0 +1,157 @@
+/* Agentic Studio — Tek Kaynaklı Tasarım Tokenları */
+:root {
+  /* 4 Katmanlı Yüzey Hiyerarşisi */
+  --surface-0: #0b0d11;
+  --surface-1: #11141b;
+  --surface-2: #171b24;
+  --surface-3: #1e2430;
+  --surface-input: #0d1016;
+  --surface-glass: rgba(17, 20, 27, 0.88);
+
+  /* Kenarlıklar */
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-default: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.19);
+
+  /* Metin */
+  --text-primary: #eef1f6;
+  --text-secondary: #aeb6c7;
+  --text-muted: #768096;
+
+  /* Birincil Vurgu */
+  --accent: #5b84ff;
+  --accent-hover: #4772f5;
+  --accent-soft: rgba(91, 132, 255, 0.14);
+  --accent-border: rgba(91, 132, 255, 0.45);
+  --accent-text: #b7cbff;
+
+  /* Semantik Durum Renkleri */
+  --status-running: #5b84ff;
+  --status-running-bg: rgba(91, 132, 255, 0.14);
+  --status-running-border: rgba(91, 132, 255, 0.4);
+
+  --status-success: #34c37d;
+  --status-success-bg: rgba(52, 195, 125, 0.14);
+  --status-success-border: rgba(52, 195, 125, 0.38);
+
+  --status-warning: #e5a93b;
+  --status-warning-bg: rgba(229, 169, 59, 0.14);
+  --status-warning-border: rgba(229, 169, 59, 0.42);
+
+  --status-danger: #f06464;
+  --status-danger-bg: rgba(240, 100, 100, 0.14);
+  --status-danger-border: rgba(240, 100, 100, 0.42);
+
+  --status-neutral: #98a2b3;
+  --status-neutral-bg: rgba(152, 162, 179, 0.12);
+  --status-neutral-border: rgba(152, 162, 179, 0.25);
+
+  /* Tipografi */
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --text-xs: 11px;
+  --text-sm: 12.5px;
+  --text-base: 13.5px;
+  --text-md: 15px;
+  --text-lg: 18px;
+
+  /* Köşe Yuvarlaklıkları */
+  --radius-xs: 5px;
+  --radius-sm: 7px;
+  --radius-md: 10px;
+  --radius-lg: 13px;
+  --radius-pill: 999px;
+
+  /* Gölgeler */
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.42);
+  --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.58);
+
+  /* Kabuk Ölçüleri */
+  --rail-width: 52px;
+  --topbar-height: 48px;
+
+  /* Z-Index Katmanları */
+  --z-base: 1;
+  --z-sidebar: 20;
+  --z-topbar: 30;
+  --z-popover: 50;
+  --z-modal: 80;
+  --z-toast: 100;
+
+  /* Geriye Dönük Uyumluluk Değişkenleri (mevcut CSS bileşenleri için) */
+  --bg-app: var(--surface-0);
+  --bg-surface: var(--surface-1);
+  --bg-elevated: var(--surface-2);
+  --bg-input: var(--surface-input);
+  --bg-hover: var(--surface-3);
+  --border: var(--border-default);
+  --danger: var(--status-danger);
+  --success: var(--status-success);
+  --warning: var(--status-warning);
+
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: 1.5;
+  color: var(--text-primary);
+  background: var(--surface-0);
+  color-scheme: dark;
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+:root[data-theme="light"] {
+  /* 4 Katmanlı Yüzey Hiyerarşisi (Açık Tema) */
+  --surface-0: #f3f5f9;
+  --surface-1: #ffffff;
+  --surface-2: #f8fafc;
+  --surface-3: #eaf0f7;
+  --surface-input: #ffffff;
+  --surface-glass: rgba(255, 255, 255, 0.9);
+
+  /* Kenarlıklar */
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border-default: rgba(15, 23, 42, 0.14);
+  --border-strong: rgba(15, 23, 42, 0.24);
+
+  /* Metin */
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #64748b;
+
+  /* Birincil Vurgu */
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: rgba(37, 99, 235, 0.12);
+  --accent-border: rgba(37, 99, 235, 0.36);
+  --accent-text: #1d4ed8;
+
+  /* Semantik Durum Renkleri */
+  --status-running: #2563eb;
+  --status-running-bg: rgba(37, 99, 235, 0.12);
+  --status-running-border: rgba(37, 99, 235, 0.34);
+
+  --status-success: #15803d;
+  --status-success-bg: rgba(22, 163, 74, 0.12);
+  --status-success-border: rgba(22, 163, 74, 0.34);
+
+  --status-warning: #b45309;
+  --status-warning-bg: rgba(217, 119, 6, 0.12);
+  --status-warning-border: rgba(217, 119, 6, 0.34);
+
+  --status-danger: #dc2626;
+  --status-danger-bg: rgba(220, 38, 38, 0.1);
+  --status-danger-border: rgba(220, 38, 38, 0.32);
+
+  --status-neutral: #475569;
+  --status-neutral-bg: rgba(100, 116, 139, 0.1);
+  --status-neutral-border: rgba(100, 116, 139, 0.24);
+
+  /* Gölgeler */
+  --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.08);
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.12);
+  --shadow-lg: 0 18px 42px rgba(15, 23, 42, 0.16);
+
+  color-scheme: light;
+}

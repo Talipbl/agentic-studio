@@ -166,6 +166,7 @@ CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   color TEXT NOT NULL DEFAULT '#3b82f6',
+  icon TEXT NOT NULL DEFAULT '',
   workspace_dir TEXT,
   description TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -565,7 +566,7 @@ export function resolveDatabasePath(): string {
   }
 
   const appData = process.env.APPDATA ?? join(process.cwd(), ".data");
-  return join(appData, "MultiAgentRAG", "app.db");
+  return join(appData, "AgenticStudio", "app.db");
 }
 
 function migrateDropProviderForeignKeys(db: AppDatabase): void {
@@ -642,6 +643,13 @@ function migrateRecurringTaskTargets(db: AppDatabase): void {
   }
 }
 
+function migrateProjectIcon(db: AppDatabase): void {
+  const cols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === "icon")) {
+    db.exec("ALTER TABLE projects ADD COLUMN icon TEXT NOT NULL DEFAULT '';");
+  }
+}
+
 export function openDatabase(dbPath = resolveDatabasePath()): AppDatabase {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
@@ -652,10 +660,11 @@ export function openDatabase(dbPath = resolveDatabasePath()): AppDatabase {
   migrateDropProviderForeignKeys(db);
   migrateStudioSessionWorkspaceDir(db);
   migrateRecurringTaskTargets(db);
+  migrateProjectIcon(db);
   db.prepare(
     `INSERT INTO settings (key, value) VALUES (?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
-  ).run("schema_version", "16");
+  ).run("schema_version", "17");
   return db;
 }
 
