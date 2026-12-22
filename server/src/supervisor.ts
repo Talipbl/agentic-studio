@@ -234,13 +234,14 @@ export function resolveReassignedStepTarget(
   }
 
   if (requested.targetType === "model") {
+    const reqProvider = requested.providerId || requested.targetId || null;
     const match =
-      inventory.models.find(
-        (m) =>
-          (requested.providerId && m.providerId === requested.providerId && m.model === requested.model) ||
-          (requested.model && m.model === requested.model) ||
-          (requested.targetId && m.providerId === requested.targetId),
-      ) ?? null;
+      (reqProvider && requested.model
+        ? inventory.models.find((m) => m.providerId === reqProvider && m.model === requested.model)
+        : undefined) ??
+      (requested.model ? inventory.models.find((m) => m.model === requested.model) : undefined) ??
+      (reqProvider ? inventory.models.find((m) => m.providerId === reqProvider) : undefined) ??
+      null;
     if (match) {
       return {
         ...current,
