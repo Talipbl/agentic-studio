@@ -462,6 +462,18 @@ export function AgentGridStudio({
   }, []);
   const [pendingAutoStart, setPendingAutoStart] = useState<{ taskId: string; prompt: string } | null>(null);
   const [planning, setPlanning] = useState(false);
+  const [pendingPlanChoice, setPendingPlanChoice] = useState<{
+    taskId: string;
+    prompt: string;
+    question: string;
+    options: Array<{
+      id: "single-fast" | "parallel-team" | "plan-build-review";
+      label: string;
+      description: string;
+      directive: string;
+    }>;
+    selectedOptionId: "single-fast" | "parallel-team" | "plan-build-review";
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -1221,6 +1233,29 @@ export function AgentGridStudio({
       });
       const { nextNodes, nextEdges } = buildGraphFromPlan(taskId, res.plan);
       const firstStepId = nextNodes[2]?.id ?? nextNodes[1].id;
+      const defaultOptionId: "single-fast" | "parallel-team" | "plan-build-review" =
+        res.plan.steps.length >= 3 ? "plan-build-review" : res.plan.steps.length === 2 ? "parallel-team" : "single-fast";
+      const options = [
+        {
+          id: "single-fast" as const,
+          label: "1. Hızlı Tek Ajan",
+          description: "Tek bir uzman ajanla en kısa sürede doğrudan sonuca git.",
+          directive: "Yönetici olarak bu işi yalnızca tek bir uzman ajanla hızlı ve doğrudan tamamla:",
+        },
+        {
+          id: "parallel-team" as const,
+          label: "2. Paralel Uzman Takımı",
+          description: "Görevi 2 paralel uzman alt ajana böl, sonuçları tek yanıtta birleştir.",
+          directive: "Yönetici olarak bu işi 2 paralel uzman alt ajana bölerek yürüt ve sonuçları birleştir:",
+        },
+        {
+          id: "plan-build-review" as const,
+          label: "3. Planla → Uygula → Denetle",
+          description: "Önce mimari plan, ardından uygulama, sonunda test ve kalite kontrolü yap.",
+          directive: "Yönetici olarak bu işi sırayla Planlayıcı, Kodcu ve Denetçi/Testçi adımlarıyla yürüt:",
+        },
+      ];
+      const question = `Görev alındı ("${promptText.trim().slice(0, 60)}"). Bunu nasıl yapalım? Aşağıdan bir yaklaşım seçip onaylayın:`;
       updateTask(taskId, (t) => ({
         ...t,
         title: t.title.startsWith("Görev Oturumu") ? promptText.trim().slice(0, 34) : t.title,
@@ -1232,7 +1267,23 @@ export function AgentGridStudio({
         selectedNodeId: firstStepId,
         openTabs: [nextNodes[1].id, ...(nextNodes[2] ? [firstStepId] : [])],
         activeTab: firstStepId,
+        chatMessages: [
+          ...t.chatMessages,
+          {
+            sender: "Yönetici Ajan",
+            role: "agent",
+            text: question,
+            time: nowShort(),
+          },
+        ],
       }));
+      setPendingPlanChoice({
+        taskId,
+        prompt: promptText.trim(),
+        question,
+        options,
+        selectedOptionId: defaultOptionId,
+      });
       setDrawerCollapsed(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Plan oluşturulamadı.");
@@ -5455,6 +5506,97 @@ export function AgentGridStudio({
                     </div>
                   </div>
                 ))}
+
+              {pendingPlanChoice && pendingPlanChoice.taskId === activeTask.id && (
+                <div
+                  className="plan-choice-card"
+                  style={{
+                    margin: "0 12px 10px",
+                    padding: "12px 14px",
+                    borderRadius: 10,
+                    border: "1px solid var(--accent)",
+                    background: "var(--bg-elevated)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ fontWeight: 600, fontSize: 13 }}>
+                    Yönetici Ajan — Bunu nasıl yapalım?
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {pendingPlanChoice.options.map((opt) => {
+                      const selected = pendingPlanChoice.selectedOptionId === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            setPendingPlanChoice((prev) =>
+                              prev ? { ...prev, selectedOptionId: opt.id } : null,
+                            )
+                          }
+                          style={{
+                            textAlign: "left",
+                            padding: "8px 10px",
+                            borderRadius: 8,
+                            border: selected ? "1px solid var(--accent)" : "1px solid var(--border)",
+                            background: selected ? "rgba(59, 130, 246, 0.14)" : "var(--bg-surface)",
+                            color: "var(--text-primary)",
+                            cursor: "pointer",
+                          }}
+                        >
+                          <div style={{ fontWeight: 600, fontSize: 12.5 }}>
+                            {selected ? "● " : "○ "}
+                            {opt.label}
+                          </div>
+                          <div className="muted small" style={{ marginTop: 2 }}>
+                            {opt.description}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 2 }}>
+                    <button
+                      type="button"
+                      className="studio-btn"
+                      onClick={() => setPendingPlanChoice(null)}
+                    >
+                      İptal
+                    </button>
+                    <button
+                      type="button"
+                      className="studio-btn primary"
+                      disabled={Boolean(runningTaskId)}
+                      onClick={() => {
+                        const chosen = pendingPlanChoice.options.find(
+                          (o) => o.id === pendingPlanChoice.selectedOptionId,
+                        );
+                        if (!chosen) return;
+                        const finalPrompt = `${chosen.directive}\n\n${pendingPlanChoice.prompt}`;
+                        updateTask(activeTask.id, (t) => ({
+                          ...t,
+                          chatMessages: [
+                            ...t.chatMessages,
+                            {
+                              sender: "Kullanıcı",
+                              role: "user",
+                              text: `Seçilen yaklaşım: ${chosen.label}`,
+                              time: nowShort(),
+                            },
+                          ],
+                        }));
+                        setPendingPlanChoice(null);
+                        setChatInput("");
+                        void runActiveTask(finalPrompt);
+                      }}
+                    >
+                      Seçimi Onayla ve Çalıştır
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <form
                 className="task-chat-panel-composer"
