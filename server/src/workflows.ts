@@ -9,6 +9,8 @@ import { runPostToolHooks, runPreToolHooks } from "./hooks/index.ts";
 
 export type WorkflowMode = "sequential" | "team";
 export type StepTargetType = "agent" | "model" | "cli";
+export type StepCondition = "always" | "on_success" | "on_failure";
+export type StepMapOver = "none" | "files" | "lines";
 
 export type WorkflowStep = {
   id: string;
@@ -20,6 +22,9 @@ export type WorkflowStep = {
   model: string | null;
   cliToolId: string | null;
   systemPrompt: string;
+  condition?: StepCondition;
+  maxLoops?: number;
+  mapOver?: StepMapOver;
 };
 
 export type WorkflowView = {
@@ -48,6 +53,14 @@ function isMode(value: unknown): value is WorkflowMode {
 
 function isTargetType(value: unknown): value is StepTargetType {
   return value === "agent" || value === "model" || value === "cli";
+}
+
+function isStepCondition(value: unknown): value is StepCondition {
+  return value === "always" || value === "on_success" || value === "on_failure";
+}
+
+function isStepMapOver(value: unknown): value is StepMapOver {
+  return value === "none" || value === "files" || value === "lines";
 }
 
 function parseSteps(json: string): WorkflowStep[] {
@@ -121,6 +134,11 @@ function normalizeStep(raw: unknown, index: number): WorkflowStep {
     throw new HttpError(400, `Adım "${name}" için bir oturumlu araç seçilmelidir.`);
   }
 
+  const condition: StepCondition = isStepCondition(obj.condition) ? obj.condition : "always";
+  const rawLoops = typeof obj.maxLoops === "number" ? Math.floor(obj.maxLoops) : 1;
+  const maxLoops = Number.isFinite(rawLoops) ? Math.min(Math.max(rawLoops, 1), 10) : 1;
+  const mapOver: StepMapOver = isStepMapOver(obj.mapOver) ? obj.mapOver : "none";
+
   return {
     id: typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : randomUUID(),
     name,
@@ -131,6 +149,9 @@ function normalizeStep(raw: unknown, index: number): WorkflowStep {
     model: targetType === "cli" ? null : model,
     cliToolId: targetType === "cli" ? cliToolId : null,
     systemPrompt,
+    condition,
+    maxLoops,
+    mapOver,
   };
 }
 
@@ -400,6 +421,7 @@ export async function executeStepTarget(
 }
 
 export function seedDefaultWorkflows(db: AppDatabase): void {
+  seedContentCreationWorkflows(db);
   const seeded = db
     .prepare("SELECT value FROM settings WHERE key = 'default_workflows_seeded'")
     .get() as { value: string } | undefined;
@@ -518,6 +540,161 @@ export function seedDefaultWorkflows(db: AppDatabase): void {
   }
   db.prepare(
     `INSERT INTO settings (key, value) VALUES ('default_workflows_seeded', '1')
+     ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now')`,
+  ).run();
+}
+
+export function seedContentCreationWorkflows(db: AppDatabase): void {
+  const seeded = db
+    .prepare("SELECT value FROM settings WHERE key = 'content_workflows_seeded'")
+    .get() as { value: string } | undefined;
+  if (seeded?.value === "1") {
+    return;
+  }
+
+  const makeContentSteps = (
+    prefix: string,
+    draftInstruction: string,
+    reviewInstruction: string,
+    finalInstruction: string,
+  ): WorkflowStep[] => [
+    {
+      id: `${prefix}-rag`,
+      name: "RAG Bağlamı Getir",
+      instruction:
+        "Çalışma klasöründeki ilgili dosyaları, mevcut belgeleri ve git değişikliklerini tarayıp kanıtlı bağlam özeti çıkar.",
+      targetType: "agent",
+      agentId: "builtin-arastirmaci",
+      providerId: null,
+      model: null,
+      cliToolId: null,
+      systemPrompt: "",
+      condition: "always",
+      maxLoops: 1,
+      mapOver: "none",
+    },
+    {
+      id: `${prefix}-draft`,
+      name: "Taslak Yaz",
+      instruction: draftInstruction,
+      targetType: "agent",
+      agentId: "builtin-kodcu",
+      providerId: null,
+      model: null,
+      cliToolId: null,
+      systemPrompt: "",
+      condition: "on_success",
+      maxLoops: 1,
+      mapOver: "none",
+    },
+    {
+      id: `${prefix}-review`,
+      name: "Denetçi Kontrolü",
+      instruction: `${reviewInstruction} Ciddi eksik varsa çıktıda [REVIZE] etiketiyle düzeltme listesi ver.`,
+      targetType: "agent",
+      agentId: "builtin-arastirmaci",
+      providerId: null,
+      model: null,
+      cliToolId: null,
+      systemPrompt: "",
+      condition: "on_success",
+      maxLoops: 1,
+      mapOver: "none",
+    },
+    {
+      id: `${prefix}-revise`,
+      name: "Revizyon ve Kaynaklı Çıktı",
+      instruction: finalInstruction,
+      targetType: "agent",
+      agentId: "builtin-asistan",
+      providerId: null,
+      model: null,
+      cliToolId: null,
+      systemPrompt: "",
+      condition: "on_success",
+      maxLoops: 3,
+      mapOver: "none",
+    },
+  ];
+
+  const contentTemplates: Array<{
+    id: string;
+    name: string;
+    description: string;
+    mode: WorkflowMode;
+    steps: WorkflowStep[];
+  }> = [
+    {
+      id: "builtin-content-readme",
+      name: "İçerik: README Güncelle",
+      description: "Proje bağlamını tarar, README taslağı yazar, denetler ve kaynaklı nihai belge üretir.",
+      mode: "sequential",
+      steps: makeContentSteps(
+        "readme",
+        "Toplanan bağlama göre kurulum, mimari, kullanım ve ortam değişkenleri bölümlerini içeren güncel README taslağı yaz.",
+        "README taslağındaki komutları, dosya yollarını ve eksikleri doğrula.",
+        "Denetçi notlarını uygulayarak yayına hazır, kaynaklı README Markdown çıktısını oluştur.",
+      ),
+    },
+    {
+      id: "builtin-content-pr",
+      name: "İçerik: PR Açıklaması",
+      description: "Değişiklik özetini, riskleri ve test planını içeren yapılandırılmış PR açıklaması üretir.",
+      mode: "sequential",
+      steps: makeContentSteps(
+        "pr",
+        "Amaç, yapılan değişiklikler, etkilenen dosyalar ve doğrulama adımlarıyla net bir PR açıklaması taslağı yaz.",
+        "PR açıklamasının değişikliklerle tutarlılığını ve test kanıtlarının eksiksizliğini kontrol et.",
+        "Denetçi geri bildirimini işleyerek kopyalamaya hazır nihai PR açıklamasını üret.",
+      ),
+    },
+    {
+      id: "builtin-content-changelog",
+      name: "İçerik: Changelog",
+      description: "Keep a Changelog biçiminde sürüm notları (Added, Changed, Fixed) üretir.",
+      mode: "sequential",
+      steps: makeContentSteps(
+        "changelog",
+        "Değişiklikleri Added / Changed / Fixed başlıkları altında kısa ve kullanıcı odaklı maddelerle taslakla.",
+        "Sürüm notlarında belirsiz veya kodla çelişen maddeleri denetle.",
+        "Denetim sonrası temiz, sürümlü Changelog Markdown çıktısını hazırla.",
+      ),
+    },
+    {
+      id: "builtin-content-tech-brief",
+      name: "İçerik: Teknik Özet",
+      description: "Mimari kararlar, riskler ve sonraki adımlar için karar almaya hazır teknik özet üretir.",
+      mode: "sequential",
+      steps: makeContentSteps(
+        "tech-brief",
+        "Problem, mevcut durum, önerilen mimari, riskler ve önerilen adımlar başlıklarıyla teknik özet taslağı yaz.",
+        "Teknik özetteki varsayımları ve dosya/sembol referanslarını doğrula.",
+        "Kaynaklı ve yönetici/mühendis okumasına hazır nihai teknik özeti üret.",
+      ),
+    },
+    {
+      id: "builtin-content-commit",
+      name: "İçerik: Commit Metni",
+      description: "Conventional Commits biçiminde başlık ve gövde içeren commit mesajı üretir.",
+      mode: "sequential",
+      steps: makeContentSteps(
+        "commit",
+        "Conventional Commits (<type>(<scope>): <description>) standardında kısa başlık ve maddeli gövde taslağı yaz.",
+        "Commit türünün, kapsamının ve emir kipinin proje kurallarına uygunluğunu denetle.",
+        "Doğrudan git commit ile kullanılabilecek nihai commit metnini üret.",
+      ),
+    },
+  ];
+
+  const insert = db.prepare(
+    `INSERT OR IGNORE INTO workflows (id, name, description, mode, steps_json)
+     VALUES (?, ?, ?, ?, ?)`,
+  );
+  for (const wf of contentTemplates) {
+    insert.run(wf.id, wf.name, wf.description, wf.mode, JSON.stringify(wf.steps));
+  }
+  db.prepare(
+    `INSERT INTO settings (key, value) VALUES ('content_workflows_seeded', '1')
      ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now')`,
   ).run();
 }

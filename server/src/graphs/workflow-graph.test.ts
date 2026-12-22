@@ -7,7 +7,8 @@ import { after, before, describe, it } from "node:test";
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import { openDatabase, type AppDatabase } from "../db.ts";
 import { getWorkflowRun, type WorkflowRunEvent } from "../workflow-runner.ts";
-import { createWorkflow } from "../workflows.ts";
+import { createWorkflow, listWorkflows, seedContentCreationWorkflows } from "../workflows.ts";
+import { writeVersionedMarkdownFile } from "../export.ts";
 import { NodeSqliteCheckpointer } from "./checkpointer.ts";
 import {
   listWorkflowRunCheckpoints,
@@ -353,5 +354,212 @@ describe("LangGraph Faz 0 + Faz 1 (Checkpointer & Workflow Graphs)", () => {
     assert.ok(detail);
     assert.equal(detail.run.status, "cancelled");
     assert.equal(detail.steps[1].status, "cancelled");
+  });
+
+  it("supports conditional branches (on_failure and on_success)", async () => {
+    mockResponder = async (_messages, model) => {
+      if (model === "fail-model") {
+        throw new Error("bilinçli hata");
+      }
+      if (model === "recover-model") {
+        return ["Hata kurtarma çıktısı"];
+      }
+      return ["Başarı dalı çıktısı"];
+    };
+
+    const workflow = createWorkflow(db, {
+      name: "Koşullu Dal Testi",
+      mode: "sequential",
+      steps: [
+        {
+          name: "Riskli Adım",
+          instruction: "Dene",
+          targetType: "model",
+          providerId,
+          model: "fail-model",
+          condition: "always",
+        },
+        {
+          name: "Başarı Dalı",
+          instruction: "Yalnızca başarılıysa çalış",
+          targetType: "model",
+          providerId,
+          model: "success-model",
+          condition: "on_success",
+        },
+        {
+          name: "Kurtarma Dalı",
+          instruction: "Hata olursa kurtar",
+          targetType: "model",
+          providerId,
+          model: "recover-model",
+          condition: "on_failure",
+        },
+      ],
+    });
+
+    const events: WorkflowRunEvent[] = [];
+    const runId = await runWorkflowWithLangGraph(
+      db,
+      workflow,
+      {
+        input: "Koşul testi",
+        workspaceDir: tmpDir,
+        signal: new AbortController().signal,
+        fallbackModel: null,
+      },
+      async (event) => {
+        events.push(event);
+      },
+    );
+
+    const detail = getWorkflowRun(db, runId);
+    assert.ok(detail);
+    assert.equal(detail.run.status, "completed");
+    assert.equal(detail.steps[0].status, "failed");
+    assert.ok(detail.steps[1].output.includes("Atlandı"));
+    assert.equal(detail.steps[2].output, "Hata kurtarma çıktısı");
+  });
+
+  it("enforces maxLoops cap on revision steps", async () => {
+    let attempts = 0;
+    mockResponder = async () => {
+      attempts += 1;
+      return [`Deneme #${attempts} [REVIZE] eksik var`];
+    };
+
+    const workflow = createWorkflow(db, {
+      name: "Döngü Tavanı Testi",
+      mode: "sequential",
+      steps: [
+        {
+          name: "Revizyon Adımı",
+          instruction: "Gerekirse revize et",
+          targetType: "model",
+          providerId,
+          model: "loop-model",
+          maxLoops: 3,
+        },
+      ],
+    });
+
+    const runId = await runWorkflowWithLangGraph(
+      db,
+      workflow,
+      {
+        input: "Döngü testi",
+        workspaceDir: tmpDir,
+        signal: new AbortController().signal,
+        fallbackModel: null,
+      },
+      async () => undefined,
+    );
+
+    assert.equal(attempts, 3);
+    const detail = getWorkflowRun(db, runId);
+    assert.ok(detail);
+    assert.equal(detail.run.status, "completed");
+    assert.ok(detail.run.finalOutput.includes("Deneme #3"));
+  });
+
+  it("runs map-reduce over files using LangGraph Send", async () => {
+    mockResponder = async (messages, model) => {
+      const userPrompt = messages.filter((m) => m.role === "user").map((m) => m.content).join("\n");
+      if (model === "list-model") {
+        return ["src/a.ts\nsrc/b.ts"];
+      }
+      if (userPrompt.includes("src/a.ts")) {
+        return ["A özeti"];
+      }
+      if (userPrompt.includes("src/b.ts")) {
+        return ["B özeti"];
+      }
+      return ["diğer"];
+    };
+
+    const workflow = createWorkflow(db, {
+      name: "Map-Reduce Testi",
+      mode: "sequential",
+      steps: [
+        {
+          name: "Dosyaları Listele",
+          instruction: "Dosyaları çıkar",
+          targetType: "model",
+          providerId,
+          model: "list-model",
+        },
+        {
+          name: "Dosya Başına Özet",
+          instruction: "Her dosyayı özetle",
+          targetType: "model",
+          providerId,
+          model: "map-model",
+          mapOver: "files",
+        },
+      ],
+    });
+
+    const runId = await runWorkflowWithLangGraph(
+      db,
+      workflow,
+      {
+        input: "Dosyaları incele",
+        workspaceDir: tmpDir,
+        signal: new AbortController().signal,
+        fallbackModel: null,
+      },
+      async () => undefined,
+    );
+
+    const detail = getWorkflowRun(db, runId);
+    assert.ok(detail);
+    assert.equal(detail.run.status, "completed");
+    assert.ok(detail.run.finalOutput.includes("### src/a.ts\nA özeti"));
+    assert.ok(detail.run.finalOutput.includes("### src/b.ts\nB özeti"));
+  });
+
+  it("seeds 5 content creation templates and writes versioned exports with sources", async () => {
+    seedContentCreationWorkflows(db);
+    const all = listWorkflows(db);
+    const contentIds = [
+      "builtin-content-readme",
+      "builtin-content-pr",
+      "builtin-content-changelog",
+      "builtin-content-tech-brief",
+      "builtin-content-commit",
+    ];
+    for (const id of contentIds) {
+      assert.ok(all.some((w) => w.id === id), `Missing content template ${id}`);
+    }
+
+    const v1 = await writeVersionedMarkdownFile(
+      tmpDir,
+      "readme",
+      "Proje Özeti",
+      "# Proje Özeti\n\nİlk sürüm.",
+      [
+        {
+          kind: "file",
+          path: "README.md",
+          startLine: 1,
+          endLine: 10,
+          snippet: "Kurulum adımları",
+          score: 0.95,
+        },
+      ],
+    );
+    assert.equal(v1.version, 1);
+    assert.equal(v1.filename, "proje-özeti-v1.md");
+    assert.ok(v1.markdown.includes("Kaynaklar"));
+    assert.ok(v1.markdown.includes("README.md"));
+
+    const v2 = await writeVersionedMarkdownFile(
+      tmpDir,
+      "readme",
+      "Proje Özeti",
+      "# Proje Özeti\n\nİkinci sürüm.",
+    );
+    assert.equal(v2.version, 2);
+    assert.equal(v2.filename, "proje-özeti-v2.md");
   });
 });

@@ -107,6 +107,7 @@ import {
   buildWorkflowMarkdown,
   buildWorkflowRunMarkdown,
   writeMarkdownFile,
+  writeVersionedMarkdownFile,
 } from "./export.ts";
 import {
   getAdapter,
@@ -1125,13 +1126,69 @@ app.post("/export/workflow/:id", async (c) => {
 });
 
 app.post("/export/workflow-run/:id", async (c) => {
-  const body = await c.req.json<{ workspaceDir?: unknown }>().catch(() => null);
+  const body = await c.req
+    .json<{ workspaceDir?: unknown; versioned?: unknown; category?: unknown }>()
+    .catch(() => null);
   const workspaceDir =
     typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
       ? body.workspaceDir.trim()
       : resolveSafeFallbackWorkspaceDir();
   const { title, markdown } = buildWorkflowRunMarkdown(db, c.req.param("id"));
+  if (body?.versioned === true) {
+    const category =
+      typeof body.category === "string" && body.category.trim() ? body.category.trim() : "icerik";
+    const grounding = await buildGroundingContext(db, { query: title, workspaceDir }).catch(
+      () => null,
+    );
+    const written = await writeVersionedMarkdownFile(
+      workspaceDir,
+      category,
+      title,
+      markdown,
+      grounding?.sources,
+    );
+    return c.json(written);
+  }
   const written = await writeMarkdownFile(workspaceDir, "akis-calistirma", title, markdown);
+  return c.json(written);
+});
+
+app.post("/export/content", async (c) => {
+  const body = await c.req
+    .json<{
+      category?: unknown;
+      title?: unknown;
+      markdown?: unknown;
+      workspaceDir?: unknown;
+      includeSources?: unknown;
+      query?: unknown;
+    }>()
+    .catch(() => null);
+  const title = typeof body?.title === "string" && body.title.trim() ? body.title.trim() : "belge";
+  const category =
+    typeof body?.category === "string" && body.category.trim() ? body.category.trim() : "icerik";
+  const markdown = typeof body?.markdown === "string" ? body.markdown : "";
+  if (!markdown.trim()) {
+    throw new HttpError(400, "Dışa aktarılacak içerik boş olamaz.");
+  }
+  const workspaceDir =
+    typeof body?.workspaceDir === "string" && body.workspaceDir.trim()
+      ? body.workspaceDir.trim()
+      : resolveSafeFallbackWorkspaceDir();
+  const grounding =
+    body?.includeSources === false
+      ? null
+      : await buildGroundingContext(db, {
+          query: typeof body?.query === "string" && body.query.trim() ? body.query.trim() : title,
+          workspaceDir,
+        }).catch(() => null);
+  const written = await writeVersionedMarkdownFile(
+    workspaceDir,
+    category,
+    title,
+    markdown,
+    grounding?.sources,
+  );
   return c.json(written);
 });
 

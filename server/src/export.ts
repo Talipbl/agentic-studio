@@ -1,9 +1,10 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { AppDatabase } from "./db.ts";
 import { listMessages } from "./chat.ts";
 import { getWorkflow } from "./workflows.ts";
 import { HttpError } from "./providers.ts";
+import { formatSourcesForAnswer, type RagSource } from "./rag.ts";
 
 function slugify(value: string): string {
   const cleaned = value
@@ -34,6 +35,63 @@ export async function writeMarkdownFile(
     filename,
     bytes: Buffer.byteLength(markdown, "utf8"),
     markdown,
+  };
+}
+
+export async function writeVersionedMarkdownFile(
+  workspaceDir: string,
+  category: string,
+  title: string,
+  markdown: string,
+  sources?: RagSource[],
+): Promise<{
+  path: string;
+  filename: string;
+  category: string;
+  version: number;
+  bytes: number;
+  markdown: string;
+}> {
+  const safeCategory = slugify(category || "genel");
+  const slug = slugify(title);
+  const categoryDir = resolve(workspaceDir, "exports", safeCategory);
+  await mkdir(categoryDir, { recursive: true });
+
+  let maxVersion = 0;
+  try {
+    const entries = await readdir(categoryDir);
+    const pattern = new RegExp(`^${slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-v(\\d+)\\.md$`);
+    for (const entry of entries) {
+      const match = entry.match(pattern);
+      if (match) {
+        const num = Number(match[1]);
+        if (Number.isFinite(num) && num > maxVersion) {
+          maxVersion = num;
+        }
+      }
+    }
+  } catch {
+    // dizin boş veya yeni oluşturuldu
+  }
+
+  const version = maxVersion + 1;
+  const sourcesBlock = sources && sources.length > 0 ? formatSourcesForAnswer(sources) : "";
+  const finalMarkdown =
+    sourcesBlock && !markdown.includes("## Kaynaklar") && !markdown.includes("### Kaynaklar")
+      ? `${markdown.trimEnd()}\n\n${sourcesBlock}\n`
+      : markdown;
+
+  const filename = `${slug}-v${version}.md`;
+  const fullPath = join(categoryDir, filename);
+  await writeFile(fullPath, finalMarkdown, "utf8");
+
+  return {
+    path: fullPath,
+    filename,
+    category: safeCategory,
+    version,
+    bytes: Buffer.byteLength(finalMarkdown, "utf8"),
+    markdown: finalMarkdown,
   };
 }
 

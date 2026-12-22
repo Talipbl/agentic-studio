@@ -29,6 +29,46 @@ import {
 import { getSqliteCheckpointer, type CheckpointSummary } from "./checkpointer.ts";
 import { recordSpan } from "../telemetry.ts";
 
+type MapResultEntry = {
+  itemIndex: number;
+  item: string;
+  output: string;
+};
+
+type MapBranchInput = {
+  runId: string;
+  stepIndex: number;
+  itemIndex: number;
+  item: string;
+  workspaceDir: string;
+  groundingText: string;
+};
+
+function extractMapItems(mode: "files" | "lines", sourceText: string): string[] {
+  const lines = sourceText
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[-*•\d.)\s]+/, "").trim())
+    .filter(Boolean);
+  if (mode === "lines") {
+    return lines.slice(0, 20);
+  }
+  const filePattern = /[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,10}/g;
+  const files: string[] = [];
+  const seen = new Set<string>();
+  for (const line of lines) {
+    const matches = line.match(filePattern);
+    if (matches) {
+      for (const m of matches) {
+        if (!seen.has(m)) {
+          seen.add(m);
+          files.push(m);
+        }
+      }
+    }
+  }
+  return (files.length > 0 ? files : lines).slice(0, 20);
+}
+
 const SequentialStateAnnotation = Annotation.Root({
   runId: Annotation<string>(),
   input: Annotation<string>(),
@@ -43,6 +83,22 @@ const SequentialStateAnnotation = Annotation.Root({
   }),
   previousOutputs: Annotation<Array<{ name: string; output: string }>>({
     reducer: (_left, right) => right,
+    default: () => [],
+  }),
+  lastStepFailed: Annotation<boolean>({
+    reducer: (_left, right) => right,
+    default: () => false,
+  }),
+  loopCounts: Annotation<Record<number, number>>({
+    reducer: (_left, right) => right,
+    default: () => ({}),
+  }),
+  loopFeedback: Annotation<string | null>({
+    reducer: (_left, right) => right,
+    default: () => null,
+  }),
+  mapResults: Annotation<MapResultEntry[] | null>({
+    reducer: (left, right) => (right === null ? [] : [...(left ?? []), ...right]),
     default: () => [],
   }),
   status: Annotation<WorkflowRunStatus>({
@@ -161,6 +217,42 @@ export async function runSequentialWorkflowGraph(
     };
   };
 
+  const hasFailureHandlerAfter = (fromIndex: number): boolean =>
+    workflow.steps.slice(fromIndex + 1).some((s) => s.condition === "on_failure");
+
+  const routeNextStep = (state: SequentialState): string | Send[] => {
+    if (state.status !== "running") {
+      return END;
+    }
+    if (state.stepIndex >= workflow.steps.length) {
+      return "finalize";
+    }
+    const nextStep = workflow.steps[state.stepIndex];
+    const cond = nextStep.condition ?? "always";
+    const willSkip =
+      (cond === "on_failure" && !state.lastStepFailed) ||
+      (cond === "on_success" && state.lastStepFailed);
+    if (!willSkip && (nextStep.mapOver === "files" || nextStep.mapOver === "lines")) {
+      const sourceText =
+        state.previousOutputs[state.previousOutputs.length - 1]?.output ?? state.input;
+      const items = extractMapItems(nextStep.mapOver, sourceText);
+      if (items.length > 0) {
+        return items.map(
+          (item, itemIndex) =>
+            new Send("execute_map_item", {
+              runId: state.runId,
+              stepIndex: state.stepIndex,
+              itemIndex,
+              item,
+              workspaceDir: state.workspaceDir,
+              groundingText: state.groundingText,
+            } satisfies MapBranchInput),
+        );
+      }
+    }
+    return "execute_step";
+  };
+
   const graph = new StateGraph(SequentialStateAnnotation)
     .addNode("prepare_grounding", async (state, config) => {
       if (signal.aborted) {
@@ -186,12 +278,35 @@ export async function runSequentialWorkflowGraph(
       const step = workflow.steps[i];
       const stepId = stepIds[i];
       const targetLabel = planned[i].targetLabel;
-      const prompt = buildSequentialPrompt(
+      const condition = step.condition ?? "always";
+
+      if (
+        (condition === "on_failure" && !state.lastStepFailed) ||
+        (condition === "on_success" && state.lastStepFailed)
+      ) {
+        const skipReason =
+          condition === "on_failure"
+            ? "(Atlandı: önceki adım başarılı)"
+            : "(Atlandı: önceki adım başarısız)";
+        markStepFinished(db, stepId, "completed", skipReason);
+        emitCustomEvent(config, { type: "step_done", runId, stepIndex: i, output: skipReason });
+        return {
+          stepIndex: i + 1,
+          loopFeedback: null,
+        };
+      }
+
+      const currentAttempt = (state.loopCounts[i] ?? 0) + 1;
+      const maxLoops = Math.min(Math.max(step.maxLoops ?? 1, 1), 10);
+      let prompt = buildSequentialPrompt(
         state.input,
         step,
         state.previousOutputs,
         state.groundingText,
       );
+      if (currentAttempt > 1 && state.loopFeedback) {
+        prompt = `${prompt}\n\n[Revizyon Turu ${currentAttempt}/${maxLoops} — Önceki deneme geri bildirimi]\n${state.loopFeedback}`;
+      }
 
       markStepRunning(db, stepId, prompt);
       emitCustomEvent(config, {
@@ -223,6 +338,15 @@ export async function runSequentialWorkflowGraph(
           return cancelSequential(config, partialOutput);
         }
 
+        const needsRevision = /\[(REVIZE|RETRY)\]/i.test(output);
+        if (needsRevision && currentAttempt < maxLoops) {
+          return {
+            stepIndex: i,
+            loopCounts: { ...state.loopCounts, [i]: currentAttempt },
+            loopFeedback: output,
+          };
+        }
+
         markStepFinished(db, stepId, "completed", output);
         try {
           recordSpan(db, {
@@ -241,6 +365,9 @@ export async function runSequentialWorkflowGraph(
 
         return {
           stepIndex: i + 1,
+          lastStepFailed: false,
+          loopCounts: { ...state.loopCounts, [i]: currentAttempt },
+          loopFeedback: null,
           previousOutputs: [...state.previousOutputs, { name: step.name, output }],
         };
       } catch (error) {
@@ -250,6 +377,15 @@ export async function runSequentialWorkflowGraph(
         }
         const message =
           error instanceof Error ? error.message : "Adım çalıştırılırken hata oluştu.";
+
+        if (currentAttempt < maxLoops) {
+          return {
+            stepIndex: i,
+            loopCounts: { ...state.loopCounts, [i]: currentAttempt },
+            loopFeedback: `Önceki deneme hata verdi: ${message}`,
+          };
+        }
+
         markStepFinished(db, stepId, "failed", partialOutput, message);
         try {
           recordSpan(db, {
@@ -265,8 +401,21 @@ export async function runSequentialWorkflowGraph(
         } catch {
           // yoksay
         }
-        markRunFinished(db, runId, "failed", partialOutput, message);
         emitCustomEvent(config, { type: "step_error", runId, stepIndex: i, message });
+
+        if (hasFailureHandlerAfter(i)) {
+          return {
+            stepIndex: i + 1,
+            lastStepFailed: true,
+            loopFeedback: null,
+            previousOutputs: [
+              ...state.previousOutputs,
+              { name: step.name, output: `[Hata: ${message}]` },
+            ],
+          };
+        }
+
+        markRunFinished(db, runId, "failed", partialOutput, message);
         emitCustomEvent(config, {
           type: "run_done",
           runId,
@@ -280,6 +429,103 @@ export async function runSequentialWorkflowGraph(
           error: message,
         };
       }
+    })
+    .addNode("execute_map_item", async (branchState, config) => {
+      const branch = branchState as unknown as MapBranchInput;
+      const step = workflow.steps[branch.stepIndex];
+      const stepId = stepIds[branch.stepIndex];
+      const targetLabel = planned[branch.stepIndex].targetLabel;
+
+      if (branch.itemIndex === 0) {
+        markStepRunning(db, stepId, `Map-Reduce (${step.mapOver}): ${branch.item}`);
+        emitCustomEvent(config, {
+          type: "step_start",
+          runId,
+          stepIndex: branch.stepIndex,
+          stepName: step.name,
+          targetLabel,
+        });
+      }
+
+      if (signal.aborted) {
+        return {
+          mapResults: [{ itemIndex: branch.itemIndex, item: branch.item, output: "(İptal edildi)" }],
+        };
+      }
+
+      const itemPrompt = [
+        step.instruction ? `Adım talimatı:\n${step.instruction}` : "",
+        branch.groundingText,
+        `İşlenecek öğe (${step.mapOver === "files" ? "dosya" : "satır"} #${branch.itemIndex + 1}):\n${branch.item}`,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      try {
+        const output = await executeStepTarget(
+          db,
+          step,
+          itemPrompt,
+          branch.workspaceDir,
+          signal,
+          options.fallbackModel,
+          (text) => {
+            emitCustomEvent(config, {
+              type: "step_delta",
+              runId,
+              stepIndex: branch.stepIndex,
+              text,
+            });
+          },
+        );
+        return {
+          mapResults: [{ itemIndex: branch.itemIndex, item: branch.item, output }],
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Öğe işlenemedi.";
+        return {
+          mapResults: [
+            { itemIndex: branch.itemIndex, item: branch.item, output: `[Hata: ${message}]` },
+          ],
+        };
+      }
+    })
+    .addNode("reduce_map", async (state, config) => {
+      const i = state.stepIndex;
+      const step = workflow.steps[i];
+      const stepId = stepIds[i];
+      const ordered = [...(state.mapResults ?? [])].sort((a, b) => a.itemIndex - b.itemIndex);
+      const combined = ordered
+        .map((entry) => `### ${entry.item}\n${entry.output}`)
+        .join("\n\n");
+
+      if (signal.aborted) {
+        markStepFinished(db, stepId, "cancelled", combined, "İptal edildi.");
+        return cancelSequential(config, combined);
+      }
+
+      markStepFinished(db, stepId, "completed", combined);
+      try {
+        recordSpan(db, {
+          runId,
+          kind: "step",
+          name: `${step.name} (map:${ordered.length})`,
+          status: "ok",
+          provider: step.providerId ?? step.targetType,
+          model: step.model ?? step.cliToolId ?? step.agentId,
+          latencyMs: 0,
+        });
+      } catch {
+        // yoksay
+      }
+      emitCustomEvent(config, { type: "step_done", runId, stepIndex: i, output: combined });
+
+      return {
+        stepIndex: i + 1,
+        lastStepFailed: false,
+        mapResults: null,
+        previousOutputs: [...state.previousOutputs, { name: step.name, output: combined }],
+      };
     })
     .addNode("finalize", async (state, config) => {
       if (state.status !== "running") {
@@ -307,18 +553,10 @@ export async function runSequentialWorkflowGraph(
       };
     })
     .addEdge(START, "prepare_grounding")
-    .addConditionalEdges("prepare_grounding", (state) => {
-      if (state.status !== "running") {
-        return END;
-      }
-      return state.stepIndex < workflow.steps.length ? "execute_step" : "finalize";
-    })
-    .addConditionalEdges("execute_step", (state) => {
-      if (state.status !== "running") {
-        return END;
-      }
-      return state.stepIndex < workflow.steps.length ? "execute_step" : "finalize";
-    })
+    .addConditionalEdges("prepare_grounding", routeNextStep)
+    .addConditionalEdges("execute_step", routeNextStep)
+    .addEdge("execute_map_item", "reduce_map")
+    .addConditionalEdges("reduce_map", routeNextStep)
     .addEdge("finalize", END)
     .compile({ checkpointer });
 

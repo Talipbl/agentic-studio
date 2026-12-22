@@ -3,6 +3,7 @@ import {
   cancelWorkflowRun,
   createWorkflow,
   deleteWorkflow,
+  exportVersionedWorkflowRun,
   fetchWorkflowRun,
   fetchWorkflowRuns,
   fetchWorkflows,
@@ -11,6 +12,8 @@ import {
   type Agent,
   type CliToolStatus,
   type ModelChoice,
+  type StepCondition,
+  type StepMapOver,
   type StepTargetType,
   type Workflow,
   type WorkflowMode,
@@ -175,6 +178,9 @@ function makeEmptyStep(index: number, agents: Agent[], preferredAgentId?: string
     model: null,
     cliToolId: null,
     systemPrompt: "",
+    condition: "always",
+    maxLoops: 1,
+    mapOver: "none",
   };
 }
 
@@ -896,13 +902,32 @@ export function WorkflowsPanel({
               )}
             </div>
             {inspectedRun && (
-              <button
-                type="button"
-                className="studio-btn"
-                onClick={() => setInspectedRun(null)}
-              >
-                × İncelemeyi Kapat
-              </button>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  type="button"
+                  className="studio-btn"
+                  onClick={async () => {
+                    try {
+                      const res = await exportVersionedWorkflowRun(inspectedRun.run.id, {
+                        workspaceDir: workspaceDir.trim() || undefined,
+                        category: "icerik",
+                      });
+                      setNotice(`Sürümlü dışa aktarıldı: exports/${res.category}/${res.filename}`);
+                    } catch (err) {
+                      setRunError(err instanceof Error ? err.message : "Dışa aktarılamadı.");
+                    }
+                  }}
+                >
+                  Kaynaklı Dışa Aktar (v+)
+                </button>
+                <button
+                  type="button"
+                  className="studio-btn"
+                  onClick={() => setInspectedRun(null)}
+                >
+                  × İncelemeyi Kapat
+                </button>
+              </div>
             )}
           </div>
 
@@ -1320,6 +1345,58 @@ export function WorkflowsPanel({
                             rows={2}
                           />
                         </label>
+
+                        {wfMode === "sequential" && (
+                          <div className="agent-form-grid">
+                            <label className="agent-field">
+                              <span className="agent-field-label">Çalışma Koşulu</span>
+                              <select
+                                value={step.condition ?? "always"}
+                                onChange={(e) =>
+                                  updateStep(index, {
+                                    condition: e.target.value as StepCondition,
+                                  })
+                                }
+                              >
+                                <option value="always">Her zaman</option>
+                                <option value="on_success">Önceki başarılıysa</option>
+                                <option value="on_failure">Önceki hata verirse</option>
+                              </select>
+                            </label>
+                            <label className="agent-field">
+                              <span className="agent-field-label">Döngü Limiti (1-5)</span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={5}
+                                value={step.maxLoops ?? 1}
+                                onChange={(e) =>
+                                  updateStep(index, {
+                                    maxLoops: Math.min(
+                                      Math.max(Number(e.target.value) || 1, 1),
+                                      5,
+                                    ),
+                                  })
+                                }
+                              />
+                            </label>
+                            <label className="agent-field">
+                              <span className="agent-field-label">Paralel Dağıtım (Map)</span>
+                              <select
+                                value={step.mapOver ?? "none"}
+                                onChange={(e) =>
+                                  updateStep(index, {
+                                    mapOver: e.target.value as StepMapOver,
+                                  })
+                                }
+                              >
+                                <option value="none">Kapalı</option>
+                                <option value="lines">Satırlar (lines)</option>
+                                <option value="files">Dosyalar (files)</option>
+                              </select>
+                            </label>
+                          </div>
+                        )}
 
                         <div className="wf-prompt-toggle-row">
                           <button

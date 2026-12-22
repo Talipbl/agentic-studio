@@ -172,6 +172,9 @@ export type CompareEvent =
 export type WorkflowMode = "sequential" | "team";
 export type StepTargetType = "agent" | "model" | "cli";
 
+export type StepCondition = "always" | "on_success" | "on_failure";
+export type StepMapOver = "none" | "files" | "lines";
+
 export type WorkflowStep = {
   id: string;
   name: string;
@@ -182,6 +185,9 @@ export type WorkflowStep = {
   model: string | null;
   cliToolId: string | null;
   systemPrompt: string;
+  condition?: StepCondition;
+  maxLoops?: number;
+  mapOver?: StepMapOver;
 };
 
 export type Workflow = {
@@ -1866,6 +1872,26 @@ export type OtelTraceSummary = {
 
 export function fetchOtelTraces(limit = 30): Promise<{ enabled: boolean; traces: OtelTraceSummary[] }> {
   return request(`/ops/otel/traces?limit=${limit}`);
+}
+
+export function exportVersionedWorkflowRun(
+  runId: string,
+  options?: { workspaceDir?: string; category?: string },
+): Promise<{
+  path: string;
+  filename: string;
+  category: string;
+  version: number;
+  bytes: number;
+}> {
+  return request(`/export/workflow-run/${encodeURIComponent(runId)}`, {
+    method: "POST",
+    body: JSON.stringify({
+      workspaceDir: options?.workspaceDir,
+      category: options?.category ?? "icerik",
+      versioned: true,
+    }),
+  });
 }
 
 export function fetchInterruptedRuns(): Promise<{ runs: InterruptedRunView[] }> {
